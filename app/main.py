@@ -363,6 +363,7 @@ def manual_order_sync(
             "rows_built": result.rows_built,
             "rows_created": result.rows_created,
             "rows_updated": result.rows_updated,
+            "rows_deleted": result.rows_deleted,
             "errors": result.errors,
             "steps": result.steps,
         },

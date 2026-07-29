@@ -60,6 +60,29 @@ class OrderLineIndexStore:
             data.update(mapping)
             self._save_unlocked(data)
 
+    def delete(self, so_id: str, sku_id: str) -> None:
+        key = line_index_key(so_id, sku_id)
+        if not key or key == "|":
+            return
+        with self._lock:
+            data = self._load_unlocked()
+            if key in data:
+                del data[key]
+                self._save_unlocked(data)
+
+    def delete_many(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        with self._lock:
+            data = self._load_unlocked()
+            changed = False
+            for key in keys:
+                if key in data:
+                    del data[key]
+                    changed = True
+            if changed:
+                self._save_unlocked(data)
+
     def is_empty(self) -> bool:
         with self._lock:
             return not self._load_unlocked()

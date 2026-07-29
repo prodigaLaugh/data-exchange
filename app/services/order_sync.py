@@ -11,21 +11,12 @@ from app.config import Settings
 from app.feishu.client import FeishuClient
 from app.fields import (
     COL_DS_AMOUNT,
-    COL_DS_ITEM_NAME,
-    COL_DS_LOGISTICS_COMPANY,
     COL_DS_ORDER_DATE,
-    COL_DS_OUTER_PAY_ID,
     COL_DS_PAY_DATE,
-    COL_DS_PAYMENT,
-    COL_DS_PRICE,
     COL_DS_QTY,
-    COL_DS_RECEIVER_NAME,
-    COL_DS_SHOP_NAME,
     COL_DS_SHOP_SITE,
     COL_DS_SKU_ID,
     COL_DS_SO_ID,
-    COL_DS_STANDARD_NAME,
-    COL_DS_STATUS,
     COL_DS_TRACKING_NO,
     field_int,
     field_money,
@@ -41,8 +32,8 @@ _QUERY_TIME_FMT = "%Y-%m-%d %H:%M:%S"
 _MAX_QUERY_DAYS = 7
 CHUNK_DELAY_SECONDS = 2.0
 PAGE_DELAY_SECONDS = 1.0
-SKU_QUERY_DELAY_SECONDS = 1.0
 WEEKLY_LOOKBACK_DAYS = 14
+REFUND_STATUS_SUCCESS = "success"
 
 
 @dataclass
@@ -55,6 +46,7 @@ class OrderSyncResult:
     rows_built: int
     rows_created: int
     rows_updated: int
+    rows_deleted: int = 0
     message: str = ""
     errors: list[str] = field(default_factory=list)
     steps: list[dict[str, Any]] = field(default_factory=list)
@@ -116,14 +108,6 @@ def _first_pay(order: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _order_status(order: dict[str, Any]) -> str:
-    for key in ("status", "shop_status"):
-        text = field_text(order.get(key))
-        if text:
-            return text
-    return ""
-
-
 def _order_tracking_no(order: dict[str, Any]) -> str:
     l_id = order.get("l_id")
     if isinstance(l_id, list):
@@ -133,46 +117,53 @@ def _order_tracking_no(order: dict[str, Any]) -> str:
     return text
 
 
-def _flatten_order_to_rows(order: dict[str, Any]) -> list[dict[str, Any]]:
+def _is_refund_success(item: dict[str, Any]) -> bool:
+    status = field_text(item.get("refund_status")).strip().lower()
+    return status == REFUND_STATUS_SUCCESS
+
+
+def _flatten_order_to_rows(
+    order: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    """
+    拆成飞书写入行；退款成功(refund_status=success)的商品行进入待删除列表。
+    返回 (upsert_rows, refund_keys)，refund_keys 为 (so_id, sku_id)。
+    """
     so_id = field_text(order.get("so_id"))
     if not so_id:
-        return []
+        return [], []
 
     pay = _first_pay(order)
     pay_date = pay.get("pay_date") or order.get("pay_date")
     order_header: dict[str, Any] = {
         COL_DS_SO_ID: so_id,
-        COL_DS_SHOP_NAME: field_text(order.get("shop_name")),
         COL_DS_SHOP_SITE: field_text(order.get("shop_site")),
         COL_DS_ORDER_DATE: format_order_date(order.get("order_date")),
         COL_DS_PAY_DATE: format_order_date(pay_date) if pay_date else "",
-        COL_DS_STATUS: _order_status(order),
-        COL_DS_LOGISTICS_COMPANY: field_text(order.get("logistics_company")),
         COL_DS_TRACKING_NO: _order_tracking_no(order),
-        COL_DS_RECEIVER_NAME: field_text(order.get("receiver_name")),
-        COL_DS_OUTER_PAY_ID: field_text(pay.get("outer_pay_id")),
-        COL_DS_PAYMENT: field_text(pay.get("payment")),
     }
 
     items = order.get("items") or []
     if not isinstance(items, list) or not items:
-        return []
+        return [], []
 
     rows: list[dict[str, Any]] = []
+    refund_keys: list[tuple[str, str]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
         sku_id = field_text(item.get("sku_id"))
         if not sku_id:
             continue
+        if _is_refund_success(item):
+            refund_keys.append((so_id, sku_id))
+            continue
         row = dict(order_header)
         row[COL_DS_SKU_ID] = sku_id
-        row[COL_DS_ITEM_NAME] = field_text(item.get("name"))
         row[COL_DS_QTY] = field_int(item.get("qty"))
-        row[COL_DS_PRICE] = field_money(item.get("price"), decimals=4)
         row[COL_DS_AMOUNT] = field_money(item.get("amount"))
         rows.append(row)
-    return rows
+    return rows, refund_keys
 
 
 def _bootstrap_index_from_feishu(
@@ -232,7 +223,6 @@ def _fetch_orders_serial(
                     all_orders.append(order)
                     chunk_orders += 1
                 elif so_id:
-                    # 同一 so_id 在重叠窗口可能出现，保留最新一条（后写入覆盖）
                     for i, existing in enumerate(all_orders):
                         if field_text(existing.get("so_id")) == so_id:
                             all_orders[i] = order
@@ -257,25 +247,14 @@ def _fetch_orders_serial(
     return all_orders
 
 
-def _attach_standard_names(
-    rows: list[dict[str, Any]],
-    sku_map: dict[str, str],
-) -> None:
-    for row in rows:
-        sku_id = field_text(row.get(COL_DS_SKU_ID))
-        if sku_id and sku_id in sku_map:
-            row[COL_DS_STANDARD_NAME] = sku_map[sku_id]
-
-
 def _upsert_rows(
     feishu: FeishuClient,
     table_id: str,
     rows: list[dict[str, Any]],
     index: OrderLineIndexStore,
-) -> tuple[int, int, list[dict[str, str]]]:
+) -> tuple[int, int]:
     updates: list[dict[str, Any]] = []
     creates: list[dict[str, Any]] = []
-    new_index: list[dict[str, str]] = []
 
     for row in rows:
         so_id = field_text(row.get(COL_DS_SO_ID))
@@ -297,12 +276,40 @@ def _upsert_rows(
     if creates:
         created_before = len(creates)
         created = feishu.batch_create_records(table_id, creates)
-        # batch_create 不返回 record_id，需回查索引：用本次写入的 key 在下次从飞书 bootstrap
-        # 创建后立即 list 成本高；改为创建后按 so_id+sku_id 批量补索引
         if created > 0 and created_before > 0:
             _refresh_index_for_rows(feishu, table_id, creates, index)
 
-    return created, updated, new_index
+    return created, updated
+
+
+def _delete_refund_rows(
+    feishu: FeishuClient,
+    table_id: str,
+    refund_keys: list[tuple[str, str]],
+    index: OrderLineIndexStore,
+) -> int:
+    """退款成功的商品行：删除飞书记录并清理本地索引。"""
+    if not refund_keys:
+        return 0
+    record_ids: list[str] = []
+    index_keys: list[str] = []
+    seen: set[str] = set()
+    for so_id, sku_id in refund_keys:
+        key = line_index_key(so_id, sku_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        rid = index.get(so_id, sku_id)
+        if rid:
+            record_ids.append(rid)
+            index_keys.append(key)
+
+    deleted = 0
+    if record_ids:
+        deleted = feishu.batch_delete_records(table_id, record_ids)
+    if index_keys:
+        index.delete_many(index_keys)
+    return deleted
 
 
 def _refresh_index_for_rows(
@@ -347,8 +354,8 @@ def run_order_sync(
     request_id: str | None = None,
 ) -> OrderSyncResult:
     """
-    聚水潭订单明细同步到飞书电商表：按 so_id + sku_id upsert。
-    使用 modified_begin/end 查询（间隔拆分为 ≤7 天）。
+    聚水潭订单明细同步到飞书电商表：按 so_id + sku_id upsert；
+    items.refund_status=success 的商品行删除飞书记录。
     """
     request_id = request_id or str(uuid.uuid4())
     table_id = table_id or settings.feishu_table_dianshang
@@ -362,6 +369,7 @@ def run_order_sync(
         rows_built=0,
         rows_created=0,
         rows_updated=0,
+        rows_deleted=0,
     )
 
     logger.info(
@@ -392,52 +400,64 @@ def run_order_sync(
     result.orders_fetched = len(orders)
 
     rows: list[dict[str, Any]] = []
+    refund_keys: list[tuple[str, str]] = []
     for order in orders:
-        rows.extend(_flatten_order_to_rows(order))
+        upsert_rows, refunds = _flatten_order_to_rows(order)
+        rows.extend(upsert_rows)
+        refund_keys.extend(refunds)
     result.rows_built = len(rows)
 
-    if not rows:
+    tracer.record(
+        "flatten",
+        True,
+        rows=len(rows),
+        refund_rows=len(refund_keys),
+    )
+
+    if refund_keys:
+        try:
+            deleted = _delete_refund_rows(feishu, table_id, refund_keys, index_store)
+            result.rows_deleted = deleted
+            tracer.record(
+                "feishu_delete_refund",
+                True,
+                refund_candidates=len(refund_keys),
+                deleted=deleted,
+            )
+        except Exception as e:
+            err = str(e)
+            result.errors.append(f"退款行删除失败: {err}")
+            tracer.record("feishu_delete_refund", False, error=err)
+
+    if not rows and not refund_keys:
         result.message = "时间范围内无有效订单商品行"
-        tracer.record("flatten", True, rows=0)
         result.steps = tracer.steps
         return result
 
-    tracer.record("flatten", True, rows=len(rows))
-
-    sku_ids = [field_text(r.get(COL_DS_SKU_ID)) for r in rows]
-    try:
-        sku_map = jst.query_skus([s for s in sku_ids if s])
-        time.sleep(SKU_QUERY_DELAY_SECONDS)
-        _attach_standard_names(rows, sku_map)
-        tracer.record("jst_skus", True, sku_count=len(sku_map), requested=len(set(sku_ids)))
-    except Exception as e:
-        err = str(e)
-        logger.warning("SKU 标准品名查询失败 request_id=%s err=%s", request_id, err)
-        result.errors.append(f"标准品名查询失败: {err}")
-        tracer.record("jst_skus", False, error=err)
-
-    try:
-        created, updated, _ = _upsert_rows(feishu, table_id, rows, index_store)
-        result.rows_created = created
-        result.rows_updated = updated
-        tracer.record(
-            "feishu_upsert",
-            True,
-            created=created,
-            updated=updated,
-        )
-    except Exception as e:
-        err = str(e)
-        result.errors.append(err)
-        result.message = f"飞书写入失败: {err}"
-        tracer.record("feishu_upsert", False, error=err)
-        result.steps = tracer.steps
-        return result
+    if rows:
+        try:
+            created, updated = _upsert_rows(feishu, table_id, rows, index_store)
+            result.rows_created = created
+            result.rows_updated = updated
+            tracer.record(
+                "feishu_upsert",
+                True,
+                created=created,
+                updated=updated,
+            )
+        except Exception as e:
+            err = str(e)
+            result.errors.append(err)
+            result.message = f"飞书写入失败: {err}"
+            tracer.record("feishu_upsert", False, error=err)
+            result.steps = tracer.steps
+            return result
 
     result.steps = tracer.steps
     result.message = (
         f"订单同步完成：查询 {result.orders_fetched} 单，"
-        f"明细 {result.rows_built} 行，新增 {result.rows_created}，更新 {result.rows_updated}"
+        f"明细 {result.rows_built} 行，新增 {result.rows_created}，"
+        f"更新 {result.rows_updated}，删除退款 {result.rows_deleted}"
     )
     logger.info("订单明细同步结束 request_id=%s %s", request_id, result.message)
     return result

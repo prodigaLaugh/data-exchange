@@ -213,6 +213,29 @@ class FeishuClient:
             created += len(chunk)
         return created
 
+    def batch_delete_records(
+        self,
+        table_id: str,
+        record_ids: list[str],
+        *,
+        chunk_size: int = 500,
+    ) -> int:
+        # https://open.feishu.cn/document/server-docs/docs/bitable-v1/app-table-record/batch_delete
+        if not record_ids:
+            return 0
+        deleted = 0
+        for i in range(0, len(record_ids), chunk_size):
+            chunk = [rid for rid in record_ids[i : i + chunk_size] if rid]
+            if not chunk:
+                continue
+            self._request(
+                "POST",
+                f"/bitable/v1/apps/{self._app_token}/tables/{table_id}/records/batch_delete",
+                json_body={"records": chunk},
+            )
+            deleted += len(chunk)
+        return deleted
+
     def get_record(self, table_id: str, record_id: str) -> dict[str, Any]:
         data = self._request(
             "GET",
