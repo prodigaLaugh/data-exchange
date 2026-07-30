@@ -248,6 +248,8 @@ class JushuitanClient:
             "modified_end": modified_end,
             "page_index": page_index,
             "page_size": page_size,
+            # 只要已发货；线下店在业务侧按 shop_site 过滤
+            "status": "Sent",
         }
         data = self._biz_post("/open/orders/single/query", biz)
         orders = data.get("orders") or []

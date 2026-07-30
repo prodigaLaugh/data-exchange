@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import logging
 import time
 import uuid
@@ -11,20 +12,17 @@ from app.config import Settings
 from app.feishu.client import FeishuClient
 from app.fields import (
     COL_DS_AMOUNT,
+    COL_DS_ONLINE_PRODUCT_NAME,
     COL_DS_ORDER_DATE,
-    COL_DS_PAY_DATE,
     COL_DS_QTY,
     COL_DS_SHOP_SITE,
     COL_DS_SKU_ID,
-    COL_DS_SO_ID,
-    COL_DS_TRACKING_NO,
     field_int,
     field_money,
     field_text,
-    format_order_date,
 )
 from app.jushuitan.client import JushuitanClient
-from app.order_line_index import OrderLineIndexStore, line_index_key
+from app.order_line_index import OrderLineIndexStore
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +30,11 @@ _QUERY_TIME_FMT = "%Y-%m-%d %H:%M:%S"
 _MAX_QUERY_DAYS = 7
 CHUNK_DELAY_SECONDS = 2.0
 PAGE_DELAY_SECONDS = 1.0
-WEEKLY_LOOKBACK_DAYS = 14
 REFUND_STATUS_SUCCESS = "success"
+OFFLINE_SHOP_SITE = "线下店铺"
+
+# 聚合主键：下单月份 + 电商平台 + 69码
+_AggKey = tuple[str, str, str]
 
 
 @dataclass
@@ -42,10 +43,11 @@ class OrderSyncResult:
     table_id: str
     modified_begin: str
     modified_end: str
-    orders_fetched: int
-    rows_built: int
-    rows_created: int
-    rows_updated: int
+    target_months: list[str] = field(default_factory=list)
+    orders_fetched: int = 0
+    rows_built: int = 0
+    rows_created: int = 0
+    rows_updated: int = 0
     rows_deleted: int = 0
     message: str = ""
     errors: list[str] = field(default_factory=list)
@@ -86,104 +88,82 @@ def _split_query_windows(begin: str, end: str, max_days: int = _MAX_QUERY_DAYS) 
     return windows
 
 
-def last_n_days_range(*, days: int = WEEKLY_LOOKBACK_DAYS, now: datetime | None = None) -> tuple[str, str]:
+def format_month_label(dt: datetime) -> str:
+    """下单时间展示：2026年03月。"""
+    return f"{dt.year}年{dt.month:02d}月"
+
+
+def previous_three_months(now: datetime | None = None) -> list[tuple[str, datetime, datetime]]:
+    """
+    返回上三个完整自然月，每项为 (标签, 月初, 月末)。
+    例如 7 月 6 日 → 4、5、6 月。
+    """
     now = now or datetime.now()
-    end = now.replace(microsecond=0)
-    begin = (end - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return begin.strftime(_QUERY_TIME_FMT), end.strftime(_QUERY_TIME_FMT)
+    first_this = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    months: list[tuple[str, datetime, datetime]] = []
+    cursor = first_this
+    for _ in range(3):
+        last_day_prev = cursor - timedelta(seconds=1)
+        month_start = last_day_prev.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        label = format_month_label(month_start)
+        months.append((label, month_start, last_day_prev))
+        cursor = month_start
+    months.reverse()
+    return months
 
 
 def year_range(year: int) -> tuple[str, str]:
     return f"{year:04d}-01-01 00:00:00", f"{year:04d}-12-31 23:59:59"
 
 
-def _first_pay(order: dict[str, Any]) -> dict[str, Any]:
-    pays = order.get("pays")
-    if isinstance(pays, list):
-        for p in pays:
-            if isinstance(p, dict):
-                return p
-    if isinstance(pays, dict):
-        return pays
-    return {}
+def months_in_year(year: int) -> list[tuple[str, datetime, datetime]]:
+    result: list[tuple[str, datetime, datetime]] = []
+    for month in range(1, 13):
+        start = datetime(year, month, 1)
+        last = calendar.monthrange(year, month)[1]
+        end = datetime(year, month, last, 23, 59, 59)
+        result.append((format_month_label(start), start, end))
+    return result
 
 
-def _order_tracking_no(order: dict[str, Any]) -> str:
-    l_id = order.get("l_id")
-    if isinstance(l_id, list):
-        parts = [field_text(x) for x in l_id if field_text(x)]
-        return "、".join(parts)
-    text = field_text(l_id) or field_text(order.get("logistics_no"))
-    return text
+def agg_index_key(month_label: str, shop_site: str, sku_id: str) -> str:
+    return f"{month_label}|{shop_site}|{sku_id}"
+
+
+def _parse_order_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = field_text(value)
+    if not text:
+        return None
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d",
+    ):
+        try:
+            return datetime.strptime(text[:19] if len(text) >= 19 else text, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def _is_refund_success(item: dict[str, Any]) -> bool:
-    status = field_text(item.get("refund_status")).strip().lower()
-    return status == REFUND_STATUS_SUCCESS
+    return field_text(item.get("refund_status")).strip().lower() == REFUND_STATUS_SUCCESS
 
 
-def _flatten_order_to_rows(
-    order: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
-    """
-    拆成飞书写入行；退款成功(refund_status=success)的商品行进入待删除列表。
-    返回 (upsert_rows, refund_keys)，refund_keys 为 (so_id, sku_id)。
-    """
-    so_id = field_text(order.get("so_id"))
-    if not so_id:
-        return [], []
-
-    pay = _first_pay(order)
-    pay_date = pay.get("pay_date") or order.get("pay_date")
-    order_header: dict[str, Any] = {
-        COL_DS_SO_ID: so_id,
-        COL_DS_SHOP_SITE: field_text(order.get("shop_site")),
-        COL_DS_ORDER_DATE: format_order_date(order.get("order_date")),
-        COL_DS_PAY_DATE: format_order_date(pay_date) if pay_date else "",
-        COL_DS_TRACKING_NO: _order_tracking_no(order),
-    }
-
-    items = order.get("items") or []
-    if not isinstance(items, list) or not items:
-        return [], []
-
-    rows: list[dict[str, Any]] = []
-    refund_keys: list[tuple[str, str]] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        sku_id = field_text(item.get("sku_id"))
-        if not sku_id:
-            continue
-        if _is_refund_success(item):
-            refund_keys.append((so_id, sku_id))
-            continue
-        row = dict(order_header)
-        row[COL_DS_SKU_ID] = sku_id
-        row[COL_DS_QTY] = field_int(item.get("qty"))
-        row[COL_DS_AMOUNT] = field_money(item.get("amount"))
-        rows.append(row)
-    return rows, refund_keys
-
-
-def _bootstrap_index_from_feishu(
-    feishu: FeishuClient,
-    table_id: str,
-    index: OrderLineIndexStore,
-) -> int:
-    records = feishu.list_all_records(table_id)
-    mapping: dict[str, str] = {}
-    for rec in records:
-        rid = rec.get("record_id")
-        fields = rec.get("fields") or {}
-        if not isinstance(fields, dict) or not rid:
-            continue
-        so_id = field_text(fields.get(COL_DS_SO_ID))
-        sku_id = field_text(fields.get(COL_DS_SKU_ID))
-        if so_id and sku_id:
-            mapping[line_index_key(so_id, sku_id)] = str(rid)
-    index.set_many(mapping)
-    return len(mapping)
+def _is_offline_shop_site(shop_site: str) -> bool:
+    """shop_site 为「线下店铺」的订单不参与电商统计。"""
+    return field_text(shop_site).strip() == OFFLINE_SHOP_SITE
 
 
 def _fetch_orders_serial(
@@ -247,63 +227,85 @@ def _fetch_orders_serial(
     return all_orders
 
 
-def _upsert_rows(
-    feishu: FeishuClient,
-    table_id: str,
-    rows: list[dict[str, Any]],
-    index: OrderLineIndexStore,
-) -> tuple[int, int]:
-    updates: list[dict[str, Any]] = []
-    creates: list[dict[str, Any]] = []
-
-    for row in rows:
-        so_id = field_text(row.get(COL_DS_SO_ID))
-        sku_id = field_text(row.get(COL_DS_SKU_ID))
-        if not so_id or not sku_id:
+def _aggregate_orders(
+    orders: list[dict[str, Any]],
+    month_labels: set[str],
+) -> dict[_AggKey, dict[str, Any]]:
+    """
+    按「月份 + shop_site + sku_id」聚合销量和实收金额。
+    - shop_site 为「线下店铺」的订单整单跳过
+    - items.refund_status=success 的商品不计入
+    - 商品名称不写（飞书自动处理）；线上商品名称取 items.name
+    """
+    groups: dict[_AggKey, dict[str, Any]] = {}
+    for order in orders:
+        shop_site = field_text(order.get("shop_site"))
+        if _is_offline_shop_site(shop_site):
             continue
-        record_id = index.get(so_id, sku_id)
-        if record_id:
-            updates.append({"record_id": record_id, "fields": row})
-        else:
-            creates.append(row)
+        order_dt = _parse_order_datetime(order.get("order_date"))
+        if not order_dt:
+            continue
+        month_label = format_month_label(order_dt)
+        if month_label not in month_labels:
+            continue
+        items = order.get("items") or []
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if _is_refund_success(item):
+                continue
+            sku_id = field_text(item.get("sku_id"))
+            if not sku_id:
+                continue
+            key = (month_label, shop_site, sku_id)
+            qty = field_int(item.get("qty"))
+            amount = field_money(item.get("amount"))
+            online_name = field_text(item.get("name"))
+            if key not in groups:
+                groups[key] = {
+                    COL_DS_ORDER_DATE: month_label,  # xxxx年xx月
+                    COL_DS_SHOP_SITE: shop_site,
+                    COL_DS_SKU_ID: sku_id,
+                    COL_DS_ONLINE_PRODUCT_NAME: online_name,
+                    COL_DS_QTY: 0,
+                    COL_DS_AMOUNT: 0.0,
+                }
+            groups[key][COL_DS_QTY] += qty
+            groups[key][COL_DS_AMOUNT] = round(
+                float(groups[key][COL_DS_AMOUNT]) + amount, 2
+            )
+            if online_name and not groups[key].get(COL_DS_ONLINE_PRODUCT_NAME):
+                groups[key][COL_DS_ONLINE_PRODUCT_NAME] = online_name
+    return groups
 
-    created = 0
-    updated = 0
 
-    if updates:
-        updated = feishu.batch_update_records(table_id, updates)
-
-    if creates:
-        created_before = len(creates)
-        created = feishu.batch_create_records(table_id, creates)
-        if created > 0 and created_before > 0:
-            _refresh_index_for_rows(feishu, table_id, creates, index)
-
-    return created, updated
-
-
-def _delete_refund_rows(
+def _delete_months_from_feishu(
     feishu: FeishuClient,
     table_id: str,
-    refund_keys: list[tuple[str, str]],
+    month_labels: set[str],
     index: OrderLineIndexStore,
 ) -> int:
-    """退款成功的商品行：删除飞书记录并清理本地索引。"""
-    if not refund_keys:
+    """删除飞书表中下单时间属于目标月份的行，并清理索引。"""
+    if not month_labels:
         return 0
+    records = feishu.list_all_records(table_id)
     record_ids: list[str] = []
     index_keys: list[str] = []
-    seen: set[str] = set()
-    for so_id, sku_id in refund_keys:
-        key = line_index_key(so_id, sku_id)
-        if key in seen:
+    for rec in records:
+        rid = rec.get("record_id")
+        fields = rec.get("fields") or {}
+        if not isinstance(fields, dict) or not rid:
             continue
-        seen.add(key)
-        rid = index.get(so_id, sku_id)
-        if rid:
-            record_ids.append(rid)
-            index_keys.append(key)
-
+        month = field_text(fields.get(COL_DS_ORDER_DATE))
+        if month not in month_labels:
+            continue
+        record_ids.append(str(rid))
+        shop = field_text(fields.get(COL_DS_SHOP_SITE))
+        sku = field_text(fields.get(COL_DS_SKU_ID))
+        if month and sku:
+            index_keys.append(agg_index_key(month, shop, sku))
     deleted = 0
     if record_ids:
         deleted = feishu.batch_delete_records(table_id, record_ids)
@@ -312,34 +314,40 @@ def _delete_refund_rows(
     return deleted
 
 
-def _refresh_index_for_rows(
+def _create_rows(
     feishu: FeishuClient,
     table_id: str,
     rows: list[dict[str, Any]],
     index: OrderLineIndexStore,
-) -> None:
-    """创建后从飞书表刷新新行的 record_id（按 so_id+sku_id 匹配）。"""
-    targets = {
-        line_index_key(field_text(r.get(COL_DS_SO_ID)), field_text(r.get(COL_DS_SKU_ID)))
-        for r in rows
-        if field_text(r.get(COL_DS_SO_ID)) and field_text(r.get(COL_DS_SKU_ID))
-    }
-    if not targets:
-        return
+) -> int:
+    if not rows:
+        return 0
+    created = feishu.batch_create_records(table_id, rows)
+    # 创建后回查 record_id 写入索引
     records = feishu.list_all_records(table_id)
     mapping: dict[str, str] = {}
+    target_keys = {
+        agg_index_key(
+            field_text(r.get(COL_DS_ORDER_DATE)),
+            field_text(r.get(COL_DS_SHOP_SITE)),
+            field_text(r.get(COL_DS_SKU_ID)),
+        )
+        for r in rows
+    }
     for rec in records:
         rid = rec.get("record_id")
         fields = rec.get("fields") or {}
         if not isinstance(fields, dict) or not rid:
             continue
-        key = line_index_key(
-            field_text(fields.get(COL_DS_SO_ID)),
+        key = agg_index_key(
+            field_text(fields.get(COL_DS_ORDER_DATE)),
+            field_text(fields.get(COL_DS_SHOP_SITE)),
             field_text(fields.get(COL_DS_SKU_ID)),
         )
-        if key in targets:
+        if key in target_keys:
             mapping[key] = str(rid)
     index.set_many(mapping)
+    return created
 
 
 def run_order_sync(
@@ -348,42 +356,77 @@ def run_order_sync(
     jst: JushuitanClient,
     settings: Settings,
     index_store: OrderLineIndexStore,
-    modified_begin: str,
-    modified_end: str,
+    modified_begin: str | None = None,
+    modified_end: str | None = None,
+    target_months: list[tuple[str, datetime, datetime]] | None = None,
     table_id: str | None = None,
     request_id: str | None = None,
 ) -> OrderSyncResult:
     """
-    聚水潭订单明细同步到飞书电商表：按 so_id + sku_id upsert；
-    items.refund_status=success 的商品行删除飞书记录。
+    按月聚合订单写入飞书：
+    - 查询 status=Sent（线下店按 shop_site=线下店铺 过滤）
+    - 维度：月份 + shop_site + sku_id，销量/实收金额累加
+    - items.refund_status=success 不计入
+    - 线上商品名称取 items.name；商品名称不写（飞书自动处理）
+    - 下单时间格式：xxxx年xx月
+    - 写入前删除目标月份已有行再重建（重叠月重写）
     """
     request_id = request_id or str(uuid.uuid4())
     table_id = table_id or settings.feishu_table_dianshang
     tracer = _OrderSyncTracer(request_id, table_id)
+
+    if target_months is None:
+        target_months = previous_three_months()
+    month_labels = [m[0] for m in target_months]
+    month_label_set = set(month_labels)
+
+    if modified_begin is None or modified_end is None:
+        begin_dt = target_months[0][1]
+        end_dt = target_months[-1][2]
+        # 延到当前时刻，覆盖月末后才修改的订单
+        now = datetime.now().replace(microsecond=0)
+        if end_dt < now:
+            end_dt = now
+        modified_begin = begin_dt.strftime(_QUERY_TIME_FMT)
+        modified_end = end_dt.strftime(_QUERY_TIME_FMT)
+
     result = OrderSyncResult(
         request_id=request_id,
         table_id=table_id,
         modified_begin=modified_begin,
         modified_end=modified_end,
-        orders_fetched=0,
-        rows_built=0,
-        rows_created=0,
-        rows_updated=0,
-        rows_deleted=0,
+        target_months=month_labels,
     )
 
     logger.info(
-        "开始订单明细同步 request_id=%s table=%s range=%s ~ %s",
+        "开始月度订单聚合同步 request_id=%s table=%s months=%s range=%s ~ %s",
         request_id,
         table_id,
+        month_labels,
         modified_begin,
         modified_end,
     )
-    tracer.record("start", True, modified_begin=modified_begin, modified_end=modified_end)
+    tracer.record(
+        "start",
+        True,
+        target_months=month_labels,
+        modified_begin=modified_begin,
+        modified_end=modified_end,
+    )
 
-    if index_store.is_empty():
-        bootstrapped = _bootstrap_index_from_feishu(feishu, table_id, index_store)
-        tracer.record("index_bootstrap", True, count=bootstrapped)
+    try:
+        deleted = _delete_months_from_feishu(
+            feishu, table_id, month_label_set, index_store
+        )
+        result.rows_deleted = deleted
+        tracer.record("feishu_delete_months", True, months=month_labels, deleted=deleted)
+    except Exception as e:
+        err = str(e)
+        result.errors.append(f"删除旧月数据失败: {err}")
+        result.message = result.errors[-1]
+        tracer.record("feishu_delete_months", False, error=err)
+        result.steps = tracer.steps
+        return result
 
     try:
         orders = _fetch_orders_serial(
@@ -398,72 +441,42 @@ def run_order_sync(
         return result
 
     result.orders_fetched = len(orders)
+    groups = _aggregate_orders(orders, month_label_set)
+    result.rows_built = len(groups)
+    tracer.record("aggregate", True, groups=len(groups), orders=len(orders))
 
-    rows: list[dict[str, Any]] = []
-    refund_keys: list[tuple[str, str]] = []
-    for order in orders:
-        upsert_rows, refunds = _flatten_order_to_rows(order)
-        rows.extend(upsert_rows)
-        refund_keys.extend(refunds)
-    result.rows_built = len(rows)
-
-    tracer.record(
-        "flatten",
-        True,
-        rows=len(rows),
-        refund_rows=len(refund_keys),
-    )
-
-    if refund_keys:
-        try:
-            deleted = _delete_refund_rows(feishu, table_id, refund_keys, index_store)
-            result.rows_deleted = deleted
-            tracer.record(
-                "feishu_delete_refund",
-                True,
-                refund_candidates=len(refund_keys),
-                deleted=deleted,
-            )
-        except Exception as e:
-            err = str(e)
-            result.errors.append(f"退款行删除失败: {err}")
-            tracer.record("feishu_delete_refund", False, error=err)
-
-    if not rows and not refund_keys:
-        result.message = "时间范围内无有效订单商品行"
+    if not groups:
+        result.message = (
+            f"统计完成：目标月 {','.join(month_labels)} 无有效已发货商品行，"
+            f"已删除旧数据 {result.rows_deleted} 行"
+        )
         result.steps = tracer.steps
         return result
 
-    if rows:
-        try:
-            created, updated = _upsert_rows(feishu, table_id, rows, index_store)
-            result.rows_created = created
-            result.rows_updated = updated
-            tracer.record(
-                "feishu_upsert",
-                True,
-                created=created,
-                updated=updated,
-            )
-        except Exception as e:
-            err = str(e)
-            result.errors.append(err)
-            result.message = f"飞书写入失败: {err}"
-            tracer.record("feishu_upsert", False, error=err)
-            result.steps = tracer.steps
-            return result
+    rows = list(groups.values())
+    try:
+        created = _create_rows(feishu, table_id, rows, index_store)
+        result.rows_created = created
+        tracer.record("feishu_create", True, created=created)
+    except Exception as e:
+        err = str(e)
+        result.errors.append(err)
+        result.message = f"飞书写入失败: {err}"
+        tracer.record("feishu_create", False, error=err)
+        result.steps = tracer.steps
+        return result
 
     result.steps = tracer.steps
     result.message = (
-        f"订单同步完成：查询 {result.orders_fetched} 单，"
-        f"明细 {result.rows_built} 行，新增 {result.rows_created}，"
-        f"更新 {result.rows_updated}，删除退款 {result.rows_deleted}"
+        f"月度统计完成：月份 {','.join(month_labels)}，"
+        f"查询订单 {result.orders_fetched}，聚合 {result.rows_built} 行，"
+        f"删除旧数据 {result.rows_deleted}，新写入 {result.rows_created}"
     )
-    logger.info("订单明细同步结束 request_id=%s %s", request_id, result.message)
+    logger.info("月度订单聚合同步结束 request_id=%s %s", request_id, result.message)
     return result
 
 
-def run_weekly_order_sync(
+def run_monthly_order_sync(
     *,
     feishu: FeishuClient,
     jst: JushuitanClient,
@@ -471,12 +484,15 @@ def run_weekly_order_sync(
     index_store: OrderLineIndexStore,
     now: datetime | None = None,
 ) -> OrderSyncResult:
-    begin, end = last_n_days_range(days=WEEKLY_LOOKBACK_DAYS, now=now)
+    """每月 6 日任务：统计上三个自然月并回写飞书。"""
     return run_order_sync(
         feishu=feishu,
         jst=jst,
         settings=settings,
         index_store=index_store,
-        modified_begin=begin,
-        modified_end=end,
+        target_months=previous_three_months(now),
     )
+
+
+# 兼容旧名称
+run_weekly_order_sync = run_monthly_order_sync

@@ -22,10 +22,8 @@ from app.request_log import (
 )
 from app.scheduler import shutdown_scheduler, start_scheduler
 from app.services.batch_push import BatchPushResult, run_batch_push
-from app.services.order_sync import OrderSyncResult, run_order_sync, year_range
+from app.services.order_sync import months_in_year, previous_three_months, run_order_sync
 from app.services.single_push import SinglePushResult, run_single_push
-from datetime import datetime
-
 from app.order_line_index import OrderLineIndexStore
 from app.push_state import PushStateStore
 
@@ -94,18 +92,10 @@ class OrderSyncResponse(BaseModel):
 
 
 class OrderSyncRequest(BaseModel):
-    """手动同步聚水潭订单明细到飞书电商表。"""
-    begin: str | None = Field(
-        None,
-        description="modified_begin，如 2026-01-01 00:00:00",
-    )
-    end: str | None = Field(
-        None,
-        description="modified_end，如 2026-12-31 23:59:59",
-    )
+    """手动同步聚水潭订单月度统计到飞书电商表。"""
     year: int | None = Field(
         None,
-        description="同步指定年份（与 begin/end 二选一，未传则默认今年）",
+        description="同步指定年份全部月份；不传则统计上三个自然月",
     )
     tableId: str | None = Field(None, description="飞书 table_id，默认 FEISHU_TABLE_DIANSHANG")
 
@@ -319,36 +309,31 @@ def manual_order_sync(
     settings: Settings = Depends(get_settings),
 ) -> OrderSyncResponse:
     """
-    手动同步聚水潭订单明细到飞书电商表（按 so_id + 69码 upsert）。
-    - 传 year：同步该年全年
-    - 传 begin + end：同步指定修改时间范围
-    - 都不传：同步今年全年
+    手动同步聚水潭已发货订单月度统计到飞书。
+    - 不传参数：统计上三个自然月（与每月 6 日定时任务相同）
+    - 传 year：统计该年 1～12 月
     """
     feishu, jst = _clients(settings)
     index = OrderLineIndexStore(settings.order_line_index_file)
     payload = body if body is not None else OrderSyncRequest.model_validate({})
-
-    if payload.begin and payload.end:
-        modified_begin, modified_end = payload.begin.strip(), payload.end.strip()
-    elif payload.year is not None:
-        modified_begin, modified_end = year_range(payload.year)
-    else:
-        modified_begin, modified_end = year_range(datetime.now().year)
-
     table_id = (payload.tableId or settings.feishu_table_dianshang).strip()
 
+    target_months = (
+        months_in_year(payload.year)
+        if payload.year is not None
+        else previous_three_months()
+    )
     try:
-        result: OrderSyncResult = run_order_sync(
+        result = run_order_sync(
             feishu=feishu,
             jst=jst,
             settings=settings,
             index_store=index,
-            modified_begin=modified_begin,
-            modified_end=modified_end,
+            target_months=target_months,
             table_id=table_id,
         )
     except Exception as e:
-        logger.exception("手动订单同步失败")
+        logger.exception("手动订单统计同步失败")
         raise HTTPException(status_code=502, detail=str(e)) from e
 
     response = OrderSyncResponse(
@@ -357,6 +342,7 @@ def manual_order_sync(
         message=result.message,
         detail={
             "table_id": result.table_id,
+            "target_months": result.target_months,
             "modified_begin": result.modified_begin,
             "modified_end": result.modified_end,
             "orders_fetched": result.orders_fetched,

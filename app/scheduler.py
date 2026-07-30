@@ -11,7 +11,7 @@ from app.feishu.client import FeishuClient
 from app.jushuitan.client import JushuitanClient
 from app.order_line_index import OrderLineIndexStore
 from app.services.logistics_sync import run_logistics_sync
-from app.services.order_sync import run_weekly_order_sync
+from app.services.order_sync import run_monthly_order_sync
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +32,12 @@ def _build_clients(settings: Settings) -> tuple[FeishuClient, JushuitanClient]:
     return feishu, jst
 
 
-def _weekly_order_sync_job() -> None:
+def _monthly_order_sync_job() -> None:
     settings = get_settings()
     feishu, jst = _build_clients(settings)
     index = OrderLineIndexStore(settings.order_line_index_file)
     try:
-        result = run_weekly_order_sync(
+        result = run_monthly_order_sync(
             feishu=feishu,
             jst=jst,
             settings=settings,
@@ -45,21 +45,22 @@ def _weekly_order_sync_job() -> None:
         )
         if result.errors:
             log_failure(
-                request_url="scheduler://weekly_order_sync",
+                request_url="scheduler://monthly_order_sync",
                 request_method="JOB",
                 response={
                     "message": result.message,
                     "request_id": result.request_id,
                     "table_id": result.table_id,
+                    "target_months": result.target_months,
                     "modified_begin": result.modified_begin,
                     "modified_end": result.modified_end,
                     "errors": result.errors,
                 },
             )
     except Exception as e:
-        logger.exception("每周订单同步任务执行失败")
+        logger.exception("每月订单统计任务执行失败")
         log_failure(
-            request_url="scheduler://weekly_order_sync",
+            request_url="scheduler://monthly_order_sync",
             request_method="JOB",
             response={"error": str(e)},
         )
@@ -96,9 +97,9 @@ def start_scheduler() -> BackgroundScheduler:
         return _scheduler
     scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
     scheduler.add_job(
-        _weekly_order_sync_job,
-        CronTrigger(day_of_week="mon", hour=3, minute=0),
-        id="weekly_order_sync",
+        _monthly_order_sync_job,
+        CronTrigger(day=6, hour=2, minute=0),
+        id="monthly_order_sync",
         replace_existing=True,
     )
     scheduler.add_job(
@@ -109,7 +110,7 @@ def start_scheduler() -> BackgroundScheduler:
     )
     scheduler.start()
     _scheduler = scheduler
-    logger.info("已启动定时任务：每周一 03:00 电商订单明细同步；每日 00:00 物流回写")
+    logger.info("已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 物流回写")
     return scheduler
 
 
