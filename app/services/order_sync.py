@@ -233,16 +233,17 @@ def _aggregate_orders(
 ) -> dict[_AggKey, dict[str, Any]]:
     """
     按「月份 + shop_site + sku_id」聚合销量和实收金额。
+    - 下单时间（飞书）取订单 modified 的年月，不再用 order_date
     - shop_site 为「线下店铺」的订单整单跳过
     - items.refund_status=success 的商品不计入
-    - 商品名称不写（飞书自动处理）；线上商品名称取 items.name
+    - 商品名称不写（飞书自动处理）；上线商品名称取 items.name
     """
     groups: dict[_AggKey, dict[str, Any]] = {}
     for order in orders:
         shop_site = field_text(order.get("shop_site"))
         if _is_offline_shop_site(shop_site):
             continue
-        order_dt = _parse_order_datetime(order.get("order_date"))
+        order_dt = _parse_order_datetime(order.get("modified"))
         if not order_dt:
             continue
         month_label = format_month_label(order_dt)
@@ -365,10 +366,10 @@ def run_order_sync(
     """
     按月聚合订单写入飞书：
     - 查询 status=Sent（线下店按 shop_site=线下店铺 过滤）
-    - 维度：月份 + shop_site + sku_id，销量/实收金额累加
+    - 维度：modified 年月 + shop_site + sku_id，销量/实收金额累加
     - items.refund_status=success 不计入
-    - 线上商品名称取 items.name；商品名称不写（飞书自动处理）
-    - 下单时间格式：xxxx年xx月
+    - 上线商品名称取 items.name；商品名称不写（飞书自动处理）
+    - 下单时间格式：xxxx年xx月（来源 modified）
     - 写入前删除目标月份已有行再重建（重叠月重写）
     """
     request_id = request_id or str(uuid.uuid4())

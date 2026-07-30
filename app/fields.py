@@ -37,7 +37,7 @@ COL_SUB_ORDER_NO = "订单编号"
 
 # 电商营收登记（月度聚合统计目标表）列名
 # 序号 / 应收金额 由飞书自动回填，同步不写
-COL_DS_ORDER_DATE = "下单时间"  # 格式：xxxx年xx月，只写年月
+COL_DS_ORDER_DATE = "下单时间"  # 格式：xxxx年xx月，取订单 modified 年月
 COL_DS_SHOP_SITE = "电商平台"
 COL_DS_SKU_ID = "69码"
 COL_DS_QTY = "销量"
