@@ -147,18 +147,18 @@ def _format_pay_date(value: Any) -> str:
 
 
 def _split_tracking_raw(raw: str) -> list[str]:
-    """拆分单个字段中可能包含的多个快递单号。"""
+    """拆分单个字段中可能包含的多个快递单号（不用空格拆，避免误伤单号）。"""
     if not raw:
         return []
     normalized = (
-        raw.replace("，", "、")
+        raw.strip()
+        .replace("，", "、")
         .replace(",", "、")
         .replace(";", "、")
         .replace("；", "、")
         .replace("/", "、")
         .replace("|", "、")
         .replace("\n", "、")
-        .replace(" ", "、")
     )
     parts: list[str] = []
     for chunk in normalized.split("、"):
@@ -181,6 +181,14 @@ def _append_unique(bucket: list[str], value: str) -> None:
     text = value.strip()
     if text and text not in bucket:
         bucket.append(text)
+
+
+def _join_unique(values: list[str]) -> str:
+    """多值写入飞书：用顿号拼接，保持出现顺序。"""
+    out: list[str] = []
+    for v in values:
+        _append_unique(out, v)
+    return "、".join(out)
 
 
 def _enrich_orders_with_logistics(
@@ -372,12 +380,15 @@ def _aggregate_orders(
     month_labels: set[str],
 ) -> dict[_AggKey, dict[str, Any]]:
     """
-    按「月份 + shop_site + sku_id」聚合销量和实收金额。
-    - 下单时间（飞书）取订单 modified 的年月
-    - 同月同店同 SKU 的多个快递单号 / 线上订单号用「、」去重拼接
-    - shop_site 为「线下店铺」的订单整单跳过
-    - items.refund_status=success 的商品不计入
-    - 商品名称不写（飞书自动处理）；上线商品名称取 items.name
+    按「年月份 + shop_site + sku_id」聚合（三者唯一确定一行）。
+
+    快递单号归属规则（按订单→商品）：
+    - 订单快递单号只归到该订单里实际包含的 SKU
+    - 例：订单1 含 A、B 快递 K1；订单2 含 A、C 快递 K2
+      → (月,Shop,A)=K1、K2；(月,Shop,B)=K1；(月,Shop,C)=K2
+
+    其它：销量/实收金额累加；refund_status=success 商品不计；
+    线下店铺整单跳过；上线商品名称取 items.name。
     """
     groups: dict[_AggKey, dict[str, Any]] = {}
     so_id_lists: dict[_AggKey, list[str]] = {}
@@ -394,12 +405,16 @@ def _aggregate_orders(
         month_label = format_month_label(order_dt)
         if month_label not in month_labels:
             continue
+
         so_id = field_text(order.get("so_id"))
-        trackings = _tracking_nos(order)
+        order_trackings = _tracking_nos(order)
         pay_date = _format_pay_date(order.get("pay_date"))
         items = order.get("items") or []
         if not isinstance(items, list):
             continue
+
+        # 先按本单 SKU 汇总数量/金额，再把本单快递单号各挂一次到这些 SKU 上
+        per_sku: dict[str, dict[str, Any]] = {}
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -408,40 +423,53 @@ def _aggregate_orders(
             sku_id = field_text(item.get("sku_id"))
             if not sku_id:
                 continue
+            slot = per_sku.get(sku_id)
+            if slot is None:
+                slot = {
+                    "qty": 0,
+                    "amount": 0.0,
+                    "name": field_text(item.get("name")),
+                }
+                per_sku[sku_id] = slot
+            slot["qty"] += field_int(item.get("qty"))
+            slot["amount"] = round(float(slot["amount"]) + field_money(item.get("amount")), 2)
+            if not slot["name"]:
+                slot["name"] = field_text(item.get("name"))
+
+        for sku_id, slot in per_sku.items():
             key = (month_label, shop_site, sku_id)
-            qty = field_int(item.get("qty"))
-            amount = field_money(item.get("amount"))
-            online_name = field_text(item.get("name"))
             if key not in groups:
                 groups[key] = {
-                    COL_DS_ORDER_DATE: month_label,  # xxxx年xx月
+                    COL_DS_ORDER_DATE: month_label,
                     COL_DS_SHOP_SITE: shop_site,
                     COL_DS_SKU_ID: sku_id,
-                    COL_DS_ONLINE_PRODUCT_NAME: online_name,
+                    COL_DS_ONLINE_PRODUCT_NAME: slot["name"],
                     COL_DS_QTY: 0,
                     COL_DS_AMOUNT: 0.0,
                 }
                 so_id_lists[key] = []
                 tracking_lists[key] = []
                 pay_date_lists[key] = []
-            groups[key][COL_DS_QTY] += qty
+
+            groups[key][COL_DS_QTY] += int(slot["qty"])
             groups[key][COL_DS_AMOUNT] = round(
-                float(groups[key][COL_DS_AMOUNT]) + amount, 2
+                float(groups[key][COL_DS_AMOUNT]) + float(slot["amount"]), 2
             )
-            if online_name and not groups[key].get(COL_DS_ONLINE_PRODUCT_NAME):
-                groups[key][COL_DS_ONLINE_PRODUCT_NAME] = online_name
+            if slot["name"] and not groups[key].get(COL_DS_ONLINE_PRODUCT_NAME):
+                groups[key][COL_DS_ONLINE_PRODUCT_NAME] = slot["name"]
+
+            # 本单快递单号 / 线上订单号：每个「订单×SKU」只记一次
             _append_unique(so_id_lists[key], so_id)
-            # 每个订单对每个聚合键只贡献一次快递单号（避免同单多 SKU 行重复累加逻辑外的干扰）
-            for tid in trackings:
+            for tid in order_trackings:
                 _append_unique(tracking_lists[key], tid)
             _append_unique(pay_date_lists[key], pay_date)
 
     multi_tracking = 0
     for key, row in groups.items():
         trackings = tracking_lists.get(key, [])
-        row[COL_DS_SO_ID] = "、".join(so_id_lists.get(key, []))
-        row[COL_DS_TRACKING_NO] = "、".join(trackings)
-        row[COL_DS_PAY_DATE] = "、".join(pay_date_lists.get(key, []))
+        row[COL_DS_SO_ID] = _join_unique(so_id_lists.get(key, []))
+        row[COL_DS_TRACKING_NO] = _join_unique(trackings)
+        row[COL_DS_PAY_DATE] = _join_unique(pay_date_lists.get(key, []))
         if len(trackings) > 1:
             multi_tracking += 1
     logger.info(
@@ -536,9 +564,10 @@ def run_order_sync(
     """
     按月聚合订单写入飞书：
     - 查询 status=Sent（线下店按 shop_site=线下店铺 过滤）
-    - 维度：modified 年月 + shop_site + sku_id，销量/实收金额累加
-    - 快递单号：订单 l_id + 物流查询补全，同组多个用「、」拼接
-    - 线上订单号、付款日期同样多值拼接
+    - 维度：年月份 + shop_site + sku_id 唯一一行；销量/实收金额累加
+    - 快递单号：只归到「该订单包含的 SKU」；同 SKU 跨单用「、」合并
+      （例：单1含A/B→K1，单2含A/C→K2 ⇒ A=K1、K2；B=K1；C=K2）
+    - 线上订单号、付款日期同样按 SKU 归属合并
     - items.refund_status=success 不计入
     - 上线商品名称取 items.name；商品名称不写（飞书自动处理）
     - 下单时间格式：xxxx年xx月（来源 modified）
