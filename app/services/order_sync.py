@@ -33,6 +33,8 @@ _QUERY_TIME_FMT = "%Y-%m-%d %H:%M:%S"
 _MAX_QUERY_DAYS = 7
 CHUNK_DELAY_SECONDS = 2.0
 PAGE_DELAY_SECONDS = 1.0
+LOGISTIC_BATCH_SIZE = 50
+LOGISTIC_DELAY_SECONDS = 1.0
 REFUND_STATUS_SUCCESS = "success"
 OFFLINE_SHOP_SITE = "线下店铺"
 
@@ -144,23 +146,128 @@ def _format_pay_date(value: Any) -> str:
     return ""
 
 
-def _tracking_nos(order: dict[str, Any]) -> list[str]:
-    """从订单取出快递单号列表（l_id 可能含多个，按常见分隔符拆分）。"""
-    raw = field_text(order.get("l_id") or order.get("logistics_no"))
+def _split_tracking_raw(raw: str) -> list[str]:
+    """拆分单个字段中可能包含的多个快递单号。"""
     if not raw:
         return []
+    normalized = (
+        raw.replace("，", "、")
+        .replace(",", "、")
+        .replace(";", "、")
+        .replace("；", "、")
+        .replace("/", "、")
+        .replace("|", "、")
+        .replace("\n", "、")
+        .replace(" ", "、")
+    )
     parts: list[str] = []
-    for chunk in raw.replace("，", "、").replace(",", "、").replace(";", "、").split("、"):
+    for chunk in normalized.split("、"):
         part = chunk.strip()
         if part and part not in parts:
             parts.append(part)
     return parts
 
 
+def _tracking_nos(order: dict[str, Any]) -> list[str]:
+    """订单快递单号：优先物流补全结果，其次订单 l_id。"""
+    enriched = order.get("_tracking_nos")
+    if isinstance(enriched, list):
+        return [str(x).strip() for x in enriched if str(x).strip()]
+    raw = field_text(order.get("l_id") or order.get("logistics_no"))
+    return _split_tracking_raw(raw)
+
+
 def _append_unique(bucket: list[str], value: str) -> None:
     text = value.strip()
     if text and text not in bucket:
         bucket.append(text)
+
+
+def _enrich_orders_with_logistics(
+    jst: JushuitanClient,
+    orders: list[dict[str, Any]],
+    *,
+    request_id: str,
+    tracer: _OrderSyncTracer,
+) -> None:
+    """
+    订单查询中的 l_id 经常为空；用 /open/logistic/query 按 so_id 批量补全。
+    同一 so_id 多条物流会全部保留，供后续按店铺+SKU 聚合拼接。
+    """
+    so_ids = list(
+        dict.fromkeys(
+            field_text(o.get("so_id")) for o in orders if field_text(o.get("so_id"))
+        )
+    )
+    if not so_ids:
+        tracer.record("jst_logistics", True, skipped=True, reason="no_so_id")
+        return
+
+    tracking_map: dict[str, list[str]] = {}
+    for order in orders:
+        so_id = field_text(order.get("so_id"))
+        if not so_id:
+            continue
+        for tid in _split_tracking_raw(
+            field_text(order.get("l_id") or order.get("logistics_no"))
+        ):
+            _append_unique(tracking_map.setdefault(so_id, []), tid)
+
+    queried = 0
+    for i in range(0, len(so_ids), LOGISTIC_BATCH_SIZE):
+        chunk = so_ids[i : i + LOGISTIC_BATCH_SIZE]
+        queried += len(chunk)
+        try:
+            logistics = jst.query_logistics(chunk)
+        except Exception as e:
+            logger.warning(
+                "物流补全失败 request_id=%s batch=%s err=%s",
+                request_id,
+                i // LOGISTIC_BATCH_SIZE + 1,
+                e,
+            )
+            tracer.record(
+                "jst_logistics",
+                False,
+                batch=i // LOGISTIC_BATCH_SIZE + 1,
+                error=str(e),
+            )
+            continue
+        for item in logistics:
+            so_id = field_text(item.get("so_id"))
+            raw = field_text(
+                item.get("l_id") or item.get("logistics_no") or item.get("快递单号")
+            )
+            if not so_id or not raw:
+                continue
+            bucket = tracking_map.setdefault(so_id, [])
+            for tid in _split_tracking_raw(raw):
+                _append_unique(bucket, tid)
+        if i + LOGISTIC_BATCH_SIZE < len(so_ids):
+            time.sleep(LOGISTIC_DELAY_SECONDS)
+
+    filled = 0
+    for order in orders:
+        so_id = field_text(order.get("so_id"))
+        nos = tracking_map.get(so_id) or []
+        order["_tracking_nos"] = nos
+        if nos:
+            filled += 1
+
+    tracer.record(
+        "jst_logistics",
+        True,
+        so_ids=len(so_ids),
+        queried=queried,
+        orders_with_tracking=filled,
+        unique_tracking_keys=sum(1 for v in tracking_map.values() if v),
+    )
+    logger.info(
+        "物流单号补全 request_id=%s so_ids=%s with_tracking=%s",
+        request_id,
+        len(so_ids),
+        filled,
+    )
 
 
 def _parse_order_datetime(value: Any) -> datetime | None:
@@ -324,14 +431,24 @@ def _aggregate_orders(
             if online_name and not groups[key].get(COL_DS_ONLINE_PRODUCT_NAME):
                 groups[key][COL_DS_ONLINE_PRODUCT_NAME] = online_name
             _append_unique(so_id_lists[key], so_id)
+            # 每个订单对每个聚合键只贡献一次快递单号（避免同单多 SKU 行重复累加逻辑外的干扰）
             for tid in trackings:
                 _append_unique(tracking_lists[key], tid)
             _append_unique(pay_date_lists[key], pay_date)
 
+    multi_tracking = 0
     for key, row in groups.items():
+        trackings = tracking_lists.get(key, [])
         row[COL_DS_SO_ID] = "、".join(so_id_lists.get(key, []))
-        row[COL_DS_TRACKING_NO] = "、".join(tracking_lists.get(key, []))
+        row[COL_DS_TRACKING_NO] = "、".join(trackings)
         row[COL_DS_PAY_DATE] = "、".join(pay_date_lists.get(key, []))
+        if len(trackings) > 1:
+            multi_tracking += 1
+    logger.info(
+        "聚合完成 groups=%s multi_tracking_rows=%s",
+        len(groups),
+        multi_tracking,
+    )
     return groups
 
 
@@ -420,7 +537,8 @@ def run_order_sync(
     按月聚合订单写入飞书：
     - 查询 status=Sent（线下店按 shop_site=线下店铺 过滤）
     - 维度：modified 年月 + shop_site + sku_id，销量/实收金额累加
-    - 同组多个快递单号、线上订单号、付款日期用「、」拼接
+    - 快递单号：订单 l_id + 物流查询补全，同组多个用「、」拼接
+    - 线上订单号、付款日期同样多值拼接
     - items.refund_status=success 不计入
     - 上线商品名称取 items.name；商品名称不写（飞书自动处理）
     - 下单时间格式：xxxx年xx月（来源 modified）
@@ -497,9 +615,30 @@ def run_order_sync(
         return result
 
     result.orders_fetched = len(orders)
+    try:
+        _enrich_orders_with_logistics(
+            jst, orders, request_id=request_id, tracer=tracer
+        )
+    except Exception as e:
+        err = str(e)
+        logger.warning("物流补全异常，继续用订单自带 l_id request_id=%s err=%s", request_id, err)
+        result.errors.append(f"物流补全失败: {err}")
+        tracer.record("jst_logistics", False, error=err)
+
     groups = _aggregate_orders(orders, month_label_set)
     result.rows_built = len(groups)
-    tracer.record("aggregate", True, groups=len(groups), orders=len(orders))
+    multi_tracking = sum(
+        1
+        for r in groups.values()
+        if "、" in field_text(r.get(COL_DS_TRACKING_NO))
+    )
+    tracer.record(
+        "aggregate",
+        True,
+        groups=len(groups),
+        orders=len(orders),
+        multi_tracking_rows=multi_tracking,
+    )
 
     if not groups:
         result.message = (
