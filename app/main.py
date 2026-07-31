@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,7 +12,7 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.debounce import Debouncer
-from app.failure_log import set_log_dir, verify_log_dir_writable
+from app.failure_log import log_failure, set_log_dir, verify_log_dir_writable
 from app.feishu.client import FeishuClient
 from app.jushuitan.client import JushuitanClient
 from app.request_log import (
@@ -29,6 +30,9 @@ from app.push_state import PushStateStore
 
 logger = logging.getLogger(__name__)
 _debouncer: Debouncer | None = None
+_order_sync_lock = threading.Lock()
+_order_sync_running = False
+_order_sync_request_id: str | None = None
 
 
 def setup_logging(level: str) -> None:
@@ -301,6 +305,103 @@ def push_jushuitan(
             _debouncer.end(debounce_key)
 
 
+def _run_order_sync_background(
+    *,
+    request_id: str,
+    settings: Settings,
+    table_id: str,
+    year: int | None,
+) -> None:
+    """后台执行订单统计，避免 nginx/网关因长时间无响应而 50x/超时。"""
+    global _order_sync_running, _order_sync_request_id
+    feishu, jst = _clients(settings)
+    index = OrderLineIndexStore(settings.order_line_index_file)
+    try:
+        if year is not None:
+            # 按月串行：全年一次拉取极易超时且难观察进度
+            month_chunks = [[m] for m in months_in_year(year)]
+            logger.info(
+                "后台订单统计开始 request_id=%s year=%s months=%s",
+                request_id,
+                year,
+                len(month_chunks),
+            )
+        else:
+            month_chunks = [previous_three_months()]
+            logger.info(
+                "后台订单统计开始 request_id=%s months=%s",
+                request_id,
+                [m[0] for m in month_chunks[0]],
+            )
+
+        all_errors: list[str] = []
+        total_created = 0
+        total_deleted = 0
+        total_orders = 0
+        total_built = 0
+        target_months: list[str] = []
+
+        for chunk in month_chunks:
+            labels = [m[0] for m in chunk]
+            target_months.extend(labels)
+            result = run_order_sync(
+                feishu=feishu,
+                jst=jst,
+                settings=settings,
+                index_store=index,
+                target_months=chunk,
+                table_id=table_id,
+                request_id=request_id,
+            )
+            total_created += result.rows_created
+            total_deleted += result.rows_deleted
+            total_orders += result.orders_fetched
+            total_built += result.rows_built
+            if result.errors:
+                all_errors.extend(result.errors)
+            logger.info(
+                "后台订单统计分片完成 request_id=%s months=%s created=%s deleted=%s errors=%s",
+                request_id,
+                labels,
+                result.rows_created,
+                result.rows_deleted,
+                result.errors,
+            )
+
+        message = (
+            f"后台统计完成：月份 {','.join(target_months)}，"
+            f"查询订单 {total_orders}，聚合 {total_built} 行，"
+            f"删除 {total_deleted}，写入 {total_created}"
+        )
+        if all_errors:
+            message = f"{message}；部分失败: {'; '.join(all_errors[:5])}"
+            log_failure(
+                request_url="api://orders/sync/background",
+                request_method="JOB",
+                response={
+                    "request_id": request_id,
+                    "table_id": table_id,
+                    "target_months": target_months,
+                    "message": message,
+                    "errors": all_errors,
+                    "rows_created": total_created,
+                    "rows_deleted": total_deleted,
+                },
+            )
+        logger.info("后台订单统计结束 request_id=%s %s", request_id, message)
+    except Exception as e:
+        logger.exception("后台订单统计异常 request_id=%s", request_id)
+        log_failure(
+            request_url="api://orders/sync/background",
+            request_method="JOB",
+            response={"request_id": request_id, "error": str(e)},
+        )
+    finally:
+        with _order_sync_lock:
+            _order_sync_running = False
+            _order_sync_request_id = None
+
+
 @app.post("/api/v1/orders/sync", response_model=OrderSyncResponse)
 def manual_order_sync(
     request: Request,
@@ -309,49 +410,58 @@ def manual_order_sync(
     settings: Settings = Depends(get_settings),
 ) -> OrderSyncResponse:
     """
-    手动同步聚水潭已发货订单月度统计到飞书。
+    手动同步聚水潭已发货订单月度统计到飞书（后台异步执行）。
     - 不传参数：统计上三个自然月（与每月 6 日定时任务相同）
-    - 传 year：统计该年 1～12 月
+    - 传 year：按月串行统计该年 1～12 月
+    接口立即返回，避免 nginx 超时；进度与结果见服务日志。
     """
-    feishu, jst = _clients(settings)
-    index = OrderLineIndexStore(settings.order_line_index_file)
+    global _order_sync_running, _order_sync_request_id
     payload = body if body is not None else OrderSyncRequest.model_validate({})
     table_id = (payload.tableId or settings.feishu_table_dianshang).strip()
+    request_id = str(uuid.uuid4())
+
+    with _order_sync_lock:
+        if _order_sync_running:
+            response = OrderSyncResponse(
+                ok=False,
+                request_id=_order_sync_request_id or request_id,
+                message="已有订单统计任务进行中，请稍后再试",
+                detail={"status": "busy", "running_request_id": _order_sync_request_id},
+            )
+            log_request_failure(request, response.model_dump(), trace_file="order-sync")
+            return response
+        _order_sync_running = True
+        _order_sync_request_id = request_id
 
     target_months = (
-        months_in_year(payload.year)
+        [m[0] for m in months_in_year(payload.year)]
         if payload.year is not None
-        else previous_three_months()
+        else [m[0] for m in previous_three_months()]
     )
-    try:
-        result = run_order_sync(
-            feishu=feishu,
-            jst=jst,
-            settings=settings,
-            index_store=index,
-            target_months=target_months,
-            table_id=table_id,
-        )
-    except Exception as e:
-        logger.exception("手动订单统计同步失败")
-        raise HTTPException(status_code=502, detail=str(e)) from e
+
+    thread = threading.Thread(
+        target=_run_order_sync_background,
+        kwargs={
+            "request_id": request_id,
+            "settings": settings,
+            "table_id": table_id,
+            "year": payload.year,
+        },
+        name=f"order-sync-{request_id[:8]}",
+        daemon=True,
+    )
+    thread.start()
 
     response = OrderSyncResponse(
-        ok=not result.errors,
-        request_id=result.request_id,
-        message=result.message,
+        ok=True,
+        request_id=request_id,
+        message="订单统计已在后台开始执行，请通过服务日志查看进度与结果",
         detail={
-            "table_id": result.table_id,
-            "target_months": result.target_months,
-            "modified_begin": result.modified_begin,
-            "modified_end": result.modified_end,
-            "orders_fetched": result.orders_fetched,
-            "rows_built": result.rows_built,
-            "rows_created": result.rows_created,
-            "rows_updated": result.rows_updated,
-            "rows_deleted": result.rows_deleted,
-            "errors": result.errors,
-            "steps": result.steps,
+            "status": "started",
+            "table_id": table_id,
+            "target_months": target_months,
+            "year": payload.year,
+            "async": True,
         },
     )
     log_request_failure(request, response.model_dump(), trace_file="order-sync")

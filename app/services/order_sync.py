@@ -438,12 +438,13 @@ def run_order_sync(
     if modified_begin is None or modified_end is None:
         begin_dt = target_months[0][1]
         end_dt = target_months[-1][2]
-        # 延到当前时刻，覆盖月末后才修改的订单
+        # 向后缓冲数日，覆盖月末后才改到目标月的单据；历史月不再拉到「现在」以免按月串行时重复全量查询
         now = datetime.now().replace(microsecond=0)
-        if end_dt < now:
-            end_dt = now
+        buffered_end = end_dt + timedelta(days=7)
+        if buffered_end > now:
+            buffered_end = now
         modified_begin = begin_dt.strftime(_QUERY_TIME_FMT)
-        modified_end = end_dt.strftime(_QUERY_TIME_FMT)
+        modified_end = buffered_end.strftime(_QUERY_TIME_FMT)
 
     result = OrderSyncResult(
         request_id=request_id,
