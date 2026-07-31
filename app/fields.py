@@ -44,11 +44,11 @@ COL_DS_QTY = "销量"
 COL_DS_AMOUNT = "实收金额"
 COL_DS_ITEM_NAME = "商品名称"  # 飞书自动处理，同步不写
 COL_DS_ONLINE_PRODUCT_NAME = "上线商品名称"  # items.name（飞书表头为「上线」非「线上」）
+COL_DS_SO_ID = "线上订单号"  # so_id
+COL_DS_TRACKING_NO = "快递单号"  # l_id
+COL_DS_PAY_DATE = "付款日期"  # pay_date
 
 # 兼容旧列名常量（历史代码/文档引用）
-COL_DS_SO_ID = "线上订单号"
-COL_DS_TRACKING_NO = "快递单号"
-COL_DS_PAY_DATE = "付款日期"
 COL_DS_SHOP_NAME = "店铺名称"
 COL_DS_STATUS = "状态"
 COL_DS_LOGISTICS_COMPANY = "快递公司"

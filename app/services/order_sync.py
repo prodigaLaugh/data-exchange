@@ -14,9 +14,12 @@ from app.fields import (
     COL_DS_AMOUNT,
     COL_DS_ONLINE_PRODUCT_NAME,
     COL_DS_ORDER_DATE,
+    COL_DS_PAY_DATE,
     COL_DS_QTY,
     COL_DS_SHOP_SITE,
     COL_DS_SKU_ID,
+    COL_DS_SO_ID,
+    COL_DS_TRACKING_NO,
     field_int,
     field_money,
     field_text,
@@ -130,6 +133,36 @@ def agg_index_key(month_label: str, shop_site: str, sku_id: str) -> str:
     return f"{month_label}|{shop_site}|{sku_id}"
 
 
+def _format_pay_date(value: Any) -> str:
+    """付款日期：优先原文字符串，否则解析后格式化为 YYYY-MM-DD HH:mm:ss。"""
+    text = field_text(value)
+    if text:
+        return text
+    dt = _parse_order_datetime(value)
+    if dt:
+        return dt.strftime(_QUERY_TIME_FMT)
+    return ""
+
+
+def _tracking_nos(order: dict[str, Any]) -> list[str]:
+    """从订单取出快递单号列表（l_id 可能含多个，按常见分隔符拆分）。"""
+    raw = field_text(order.get("l_id") or order.get("logistics_no"))
+    if not raw:
+        return []
+    parts: list[str] = []
+    for chunk in raw.replace("，", "、").replace(",", "、").replace(";", "、").split("、"):
+        part = chunk.strip()
+        if part and part not in parts:
+            parts.append(part)
+    return parts
+
+
+def _append_unique(bucket: list[str], value: str) -> None:
+    text = value.strip()
+    if text and text not in bucket:
+        bucket.append(text)
+
+
 def _parse_order_datetime(value: Any) -> datetime | None:
     if value is None:
         return None
@@ -233,12 +266,17 @@ def _aggregate_orders(
 ) -> dict[_AggKey, dict[str, Any]]:
     """
     按「月份 + shop_site + sku_id」聚合销量和实收金额。
-    - 下单时间（飞书）取订单 modified 的年月，不再用 order_date
+    - 下单时间（飞书）取订单 modified 的年月
+    - 同月同店同 SKU 的多个快递单号 / 线上订单号用「、」去重拼接
     - shop_site 为「线下店铺」的订单整单跳过
     - items.refund_status=success 的商品不计入
     - 商品名称不写（飞书自动处理）；上线商品名称取 items.name
     """
     groups: dict[_AggKey, dict[str, Any]] = {}
+    so_id_lists: dict[_AggKey, list[str]] = {}
+    tracking_lists: dict[_AggKey, list[str]] = {}
+    pay_date_lists: dict[_AggKey, list[str]] = {}
+
     for order in orders:
         shop_site = field_text(order.get("shop_site"))
         if _is_offline_shop_site(shop_site):
@@ -249,6 +287,9 @@ def _aggregate_orders(
         month_label = format_month_label(order_dt)
         if month_label not in month_labels:
             continue
+        so_id = field_text(order.get("so_id"))
+        trackings = _tracking_nos(order)
+        pay_date = _format_pay_date(order.get("pay_date"))
         items = order.get("items") or []
         if not isinstance(items, list):
             continue
@@ -273,12 +314,24 @@ def _aggregate_orders(
                     COL_DS_QTY: 0,
                     COL_DS_AMOUNT: 0.0,
                 }
+                so_id_lists[key] = []
+                tracking_lists[key] = []
+                pay_date_lists[key] = []
             groups[key][COL_DS_QTY] += qty
             groups[key][COL_DS_AMOUNT] = round(
                 float(groups[key][COL_DS_AMOUNT]) + amount, 2
             )
             if online_name and not groups[key].get(COL_DS_ONLINE_PRODUCT_NAME):
                 groups[key][COL_DS_ONLINE_PRODUCT_NAME] = online_name
+            _append_unique(so_id_lists[key], so_id)
+            for tid in trackings:
+                _append_unique(tracking_lists[key], tid)
+            _append_unique(pay_date_lists[key], pay_date)
+
+    for key, row in groups.items():
+        row[COL_DS_SO_ID] = "、".join(so_id_lists.get(key, []))
+        row[COL_DS_TRACKING_NO] = "、".join(tracking_lists.get(key, []))
+        row[COL_DS_PAY_DATE] = "、".join(pay_date_lists.get(key, []))
     return groups
 
 
@@ -367,6 +420,7 @@ def run_order_sync(
     按月聚合订单写入飞书：
     - 查询 status=Sent（线下店按 shop_site=线下店铺 过滤）
     - 维度：modified 年月 + shop_site + sku_id，销量/实收金额累加
+    - 同组多个快递单号、线上订单号、付款日期用「、」拼接
     - items.refund_status=success 不计入
     - 上线商品名称取 items.name；商品名称不写（飞书自动处理）
     - 下单时间格式：xxxx年xx月（来源 modified）
