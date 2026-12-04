@@ -18,6 +18,9 @@ TOKEN_URL = f"{FEISHU_BASE}/auth/v3/tenant_access_token/internal"
 
 # 过期前提前刷新（秒），tenant_access_token 有效期通常为 7200s
 FEISHU_REFRESH_BEFORE_SECONDS = 600
+# 飞书网关偶发 502/503/504，读取类请求可安全重试
+_GET_RETRY_STATUS = frozenset({502, 503, 504})
+_GET_RETRY_ATTEMPTS = 3
 
 
 class FeishuApiError(Exception):
@@ -109,20 +112,54 @@ class FeishuClient:
         retry_on_token_error: bool = True,
     ) -> dict[str, Any]:
         url = f"{FEISHU_BASE}{path}"
-        try:
-            with httpx.Client(timeout=60.0) as client:
-                token = self._ensure_token(client)
-                resp = client.request(
-                    method,
-                    url,
-                    headers={"Authorization": f"Bearer {token}"},
-                    params=params,
-                    json=json_body,
-                )
-                resp.raise_for_status()
-                body = resp.json()
-        except httpx.HTTPError as e:
-            raise
+        is_get = method.upper() == "GET"
+        attempts = _GET_RETRY_ATTEMPTS if is_get else 1
+        body: dict[str, Any] | None = None
+        last_error: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                with httpx.Client(timeout=60.0) as client:
+                    token = self._ensure_token(client)
+                    resp = client.request(
+                        method,
+                        url,
+                        headers={"Authorization": f"Bearer {token}"},
+                        params=params,
+                        json=json_body,
+                    )
+                    if (
+                        is_get
+                        and resp.status_code in _GET_RETRY_STATUS
+                        and attempt < attempts
+                    ):
+                        logger.warning(
+                            "飞书 GET %s 返回 %s，第 %s/%s 次重试",
+                            path,
+                            resp.status_code,
+                            attempt,
+                            attempts,
+                        )
+                        time.sleep(attempt)
+                        continue
+                    resp.raise_for_status()
+                    body = resp.json()
+                    last_error = None
+                    break
+            except httpx.HTTPError as e:
+                last_error = e
+                if is_get and attempt < attempts:
+                    logger.warning(
+                        "飞书 GET %s 失败，第 %s/%s 次重试: %s",
+                        path,
+                        attempt,
+                        attempts,
+                        e,
+                    )
+                    time.sleep(attempt)
+                    continue
+                raise
+        if body is None:
+            raise last_error or FeishuApiError(f"飞书请求失败: {path}")
 
         code = body.get("code")
         msg = str(body.get("msg") or "")

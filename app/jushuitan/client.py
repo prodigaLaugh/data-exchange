@@ -281,12 +281,38 @@ class JushuitanClient:
         return all_orders
 
     def query_inventory_qty(self, sku_ids: list[str], *, chunk_size: int = 20) -> dict[str, int]:
+        """按 sku_id 查库存，返回 sku_id -> qty。同一 sku 多仓累加。"""
+        return self._query_inventory(
+            sku_ids,
+            param_key="sku_ids",
+            result_key="sku_id",
+            chunk_size=chunk_size,
+        )
+
+    def query_inventory_qty_by_names(
+        self, names: list[str], *, chunk_size: int = 20
+    ) -> dict[str, int]:
+        """按商品名称查库存，返回去首尾空格后的 name -> qty。同名多行累加。"""
+        return self._query_inventory(
+            names,
+            param_key="names",
+            result_key="name",
+            chunk_size=chunk_size,
+        )
+
+    def _query_inventory(
+        self,
+        values: list[str],
+        *,
+        param_key: str,
+        result_key: str,
+        chunk_size: int,
+    ) -> dict[str, int]:
         """
-        按 sku_id 查库存，返回 sku_id -> 实际库存(qty)。
-        接口 /open/inventory/query；sku_ids 逗号分隔，单次不超过 20 个。
-        同一 sku 多行（分仓）时累加 qty。
+        /open/inventory/query。sku_ids 或 names 逗号分隔，单次不超过 chunk_size。
+        查询值与返回键都会去掉首尾空格。
         """
-        unique = list(dict.fromkeys(str(s).strip() for s in sku_ids if str(s).strip()))
+        unique = list(dict.fromkeys(str(s).strip() for s in values if str(s).strip()))
         if not unique:
             return {}
         mapping: dict[str, int] = {}
@@ -297,7 +323,7 @@ class JushuitanClient:
                 biz: dict[str, Any] = {
                     "page_index": page,
                     "page_size": 100,
-                    "sku_ids": ",".join(chunk),
+                    param_key: ",".join(chunk),
                 }
                 data = self._biz_post("/open/inventory/query", biz)
                 items = data.get("inventorys") or data.get("datas") or data.get("items") or []
@@ -308,15 +334,23 @@ class JushuitanClient:
                 for item in items:
                     if not isinstance(item, dict):
                         continue
-                    sid = str(item.get("sku_id") or "").strip()
-                    if not sid:
+                    if result_key == "name":
+                        key = str(
+                            item.get("name")
+                            or item.get("sku_name")
+                            or item.get("item_name")
+                            or ""
+                        ).strip()
+                    else:
+                        key = str(item.get("sku_id") or "").strip()
+                    if not key:
                         continue
                     raw_qty = item.get("qty")
                     try:
                         qty = int(float(raw_qty)) if raw_qty not in (None, "") else 0
                     except (TypeError, ValueError):
                         qty = 0
-                    mapping[sid] = mapping.get(sid, 0) + qty
+                    mapping[key] = mapping.get(key, 0) + qty
                 if not data.get("has_next") or not items:
                     break
                 page += 1

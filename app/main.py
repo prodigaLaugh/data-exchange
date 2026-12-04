@@ -321,7 +321,7 @@ def inventory_refresh(
     _: Annotated[None, Depends(verify_submit_key)] = None,
     settings: Settings = Depends(get_settings),
 ) -> InventoryRefreshResponse:
-    """单行查询聚水潭库存并回写「实际库存数量」。飞书按钮工作流调用。"""
+    """单行查询聚水潭库存并回写「实时库存数量」。飞书按钮工作流调用。"""
     record_id = resolve_record_id(
         request,
         query_record_id=recordId,
