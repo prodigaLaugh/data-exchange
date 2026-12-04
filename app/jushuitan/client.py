@@ -280,6 +280,48 @@ class JushuitanClient:
             page += 1
         return all_orders
 
+    def query_inventory_qty(self, sku_ids: list[str], *, chunk_size: int = 20) -> dict[str, int]:
+        """
+        按 sku_id 查库存，返回 sku_id -> 实际库存(qty)。
+        接口 /open/inventory/query；sku_ids 逗号分隔，单次不超过 20 个。
+        同一 sku 多行（分仓）时累加 qty。
+        """
+        unique = list(dict.fromkeys(str(s).strip() for s in sku_ids if str(s).strip()))
+        if not unique:
+            return {}
+        mapping: dict[str, int] = {}
+        for i in range(0, len(unique), chunk_size):
+            chunk = unique[i : i + chunk_size]
+            page = 1
+            while True:
+                biz: dict[str, Any] = {
+                    "page_index": page,
+                    "page_size": 100,
+                    "sku_ids": ",".join(chunk),
+                }
+                data = self._biz_post("/open/inventory/query", biz)
+                items = data.get("inventorys") or data.get("datas") or data.get("items") or []
+                if isinstance(items, dict):
+                    items = [items]
+                if not isinstance(items, list):
+                    items = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    sid = str(item.get("sku_id") or "").strip()
+                    if not sid:
+                        continue
+                    raw_qty = item.get("qty")
+                    try:
+                        qty = int(float(raw_qty)) if raw_qty not in (None, "") else 0
+                    except (TypeError, ValueError):
+                        qty = 0
+                    mapping[sid] = mapping.get(sid, 0) + qty
+                if not data.get("has_next") or not items:
+                    break
+                page += 1
+        return mapping
+
     def query_skus(
         self,
         sku_ids: list[str],

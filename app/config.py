@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     # 关联子表 table_id；不填则从父表「关联文创营收」字段元数据自动解析
     feishu_table_wenchuang_items: str = Field("", alias="FEISHU_TABLE_WENCHUANG_ITEMS")
     feishu_table_dianshang: str = Field(..., alias="FEISHU_TABLE_DIANSHANG")
+    # 库存表 table_id；未上线前可为占位 xxxxxx
+    feishu_table_kucun: str = Field("xxxxxx", alias="FEISHU_TABLE_KUCUN")
 
     jst_app_key: str = Field(..., alias="JST_APP_KEY")
     jst_app_secret: str = Field(..., alias="JST_APP_SECRET")

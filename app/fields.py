@@ -58,6 +58,10 @@ COL_DS_PAYMENT = "付款方式"
 COL_DS_PRICE = "商品单价"
 COL_DS_STANDARD_NAME = "标准品名"
 
+# 库存表：用 69 码查聚水潭，回写实际库存数量
+COL_INV_SKU = "69码"
+COL_INV_QTY = "实际库存数量"
+
 # 已废弃：旧月度汇总列名（保留常量避免误引用）
 COL_SALE_MONTH = "销售日期"
 COL_ECOMMERCE_PLATFORM = "电商平台"

@@ -10,6 +10,7 @@ from app.failure_log import log_failure
 from app.feishu.client import FeishuClient
 from app.jushuitan.client import JushuitanClient
 from app.order_line_index import OrderLineIndexStore
+from app.services.inventory_sync import run_inventory_sync
 from app.services.logistics_sync import run_logistics_sync
 from app.services.order_sync import run_monthly_order_sync
 
@@ -66,6 +67,31 @@ def _monthly_order_sync_job() -> None:
         )
 
 
+def _inventory_sync_job() -> None:
+    settings = get_settings()
+    feishu, jst = _build_clients(settings)
+    try:
+        result = run_inventory_sync(feishu=feishu, jst=jst, settings=settings)
+        if result.errors or not result.ok:
+            log_failure(
+                request_url="scheduler://inventory_sync",
+                request_method="JOB",
+                response={
+                    "message": result.message,
+                    "request_id": result.request_id,
+                    "table_id": result.table_id,
+                    "errors": result.errors,
+                },
+            )
+    except Exception as e:
+        logger.exception("每日库存同步任务执行失败")
+        log_failure(
+            request_url="scheduler://inventory_sync",
+            request_method="JOB",
+            response={"error": str(e)},
+        )
+
+
 def _logistics_job() -> None:
     settings = get_settings()
     feishu, jst = _build_clients(settings)
@@ -108,9 +134,17 @@ def start_scheduler() -> BackgroundScheduler:
         id="logistics_sync",
         replace_existing=True,
     )
+    scheduler.add_job(
+        _inventory_sync_job,
+        CronTrigger(hour=4, minute=0),
+        id="inventory_sync",
+        replace_existing=True,
+    )
     scheduler.start()
     _scheduler = scheduler
-    logger.info("已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 物流回写")
+    logger.info(
+        "已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 物流回写；每日 04:00 库存回写"
+    )
     return scheduler
 
 

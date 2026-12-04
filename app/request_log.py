@@ -149,6 +149,8 @@ def _trace_file_for_path(path: str) -> str | None:
         return "order-sync"
     if path == "/api/v1/batch-push":
         return "batch-push"
+    if path in ("/api/v1/inventory/sync", "/api/v1/inventory/refresh"):
+        return "inventory-sync"
     return None
 
 

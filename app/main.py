@@ -23,6 +23,7 @@ from app.request_log import (
 )
 from app.scheduler import shutdown_scheduler, start_scheduler
 from app.services.batch_push import BatchPushResult, run_batch_push
+from app.services.inventory_sync import run_inventory_sync, run_single_inventory_sync
 from app.services.order_sync import months_in_year, previous_three_months, run_order_sync
 from app.services.single_push import SinglePushResult, run_single_push
 from app.order_line_index import OrderLineIndexStore
@@ -303,6 +304,97 @@ def push_jushuitan(
     finally:
         if _debouncer is not None:
             _debouncer.end(debounce_key)
+
+
+class InventoryRefreshResponse(BaseModel):
+    ok: bool
+    request_id: str
+    message: str
+    detail: dict[str, Any] | None = None
+
+
+@app.post("/api/v1/inventory/refresh", response_model=InventoryRefreshResponse)
+def inventory_refresh(
+    request: Request,
+    recordId: Annotated[str | None, Query(description="飞书 record_id")] = None,
+    record_id_query: Annotated[str | None, Query(alias="record_id")] = None,
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> InventoryRefreshResponse:
+    """单行查询聚水潭库存并回写「实际库存数量」。飞书按钮工作流调用。"""
+    record_id = resolve_record_id(
+        request,
+        query_record_id=recordId,
+        query_record_id_snake=record_id_query,
+    )
+    if not record_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "recordId 不能为空",
+                "hint": '请传 JSON：{"recordId":"recXXX"}，或 URL：?recordId=recXXX',
+            },
+        )
+    feishu, jst = _clients(settings)
+    request_id = str(uuid.uuid4())
+    try:
+        result = run_single_inventory_sync(
+            record_id=record_id,
+            feishu=feishu,
+            jst=jst,
+            settings=settings,
+            request_id=request_id,
+        )
+    except Exception as e:
+        logger.exception("单条库存更新失败 record_id=%s", record_id)
+        raise HTTPException(
+            status_code=502,
+            detail={"request_id": request_id, "error": str(e)},
+        ) from e
+    response = InventoryRefreshResponse(
+        ok=result.ok,
+        request_id=result.request_id,
+        message=result.message,
+        detail={
+            "table_id": result.table_id,
+            "record_id": result.record_id,
+            "sku_id": result.sku_id,
+            "qty": result.qty,
+            "errors": result.errors,
+        },
+    )
+    log_request_failure(request, response.model_dump(), trace_file="inventory-sync")
+    return response
+
+
+@app.post("/api/v1/inventory/sync", response_model=InventoryRefreshResponse)
+def inventory_sync_all(
+    request: Request,
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> InventoryRefreshResponse:
+    """手动全表同步库存（与每日 04:00 任务相同）。"""
+    feishu, jst = _clients(settings)
+    try:
+        result = run_inventory_sync(feishu=feishu, jst=jst, settings=settings)
+    except Exception as e:
+        logger.exception("全量库存同步失败")
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    response = InventoryRefreshResponse(
+        ok=result.ok and not result.errors,
+        request_id=result.request_id,
+        message=result.message,
+        detail={
+            "table_id": result.table_id,
+            "rows_scanned": result.rows_scanned,
+            "sku_queried": result.sku_queried,
+            "rows_updated": result.rows_updated,
+            "sku_missing": result.sku_missing,
+            "errors": result.errors,
+        },
+    )
+    log_request_failure(request, response.model_dump(), trace_file="inventory-sync")
+    return response
 
 
 def _run_order_sync_background(
