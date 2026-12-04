@@ -373,7 +373,7 @@ def inventory_sync_all(
     _: Annotated[None, Depends(verify_submit_key)] = None,
     settings: Settings = Depends(get_settings),
 ) -> InventoryRefreshResponse:
-    """手动全表同步库存（与每日 04:00 任务相同）。"""
+    """手动全表同步库存（与每日 06:00 任务相同）。"""
     feishu, jst = _clients(settings)
     try:
         result = run_inventory_sync(feishu=feishu, jst=jst, settings=settings)

@@ -136,14 +136,14 @@ def start_scheduler() -> BackgroundScheduler:
     )
     scheduler.add_job(
         _inventory_sync_job,
-        CronTrigger(hour=4, minute=0),
+        CronTrigger(hour=6, minute=0),
         id="inventory_sync",
         replace_existing=True,
     )
     scheduler.start()
     _scheduler = scheduler
     logger.info(
-        "已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 物流回写；每日 04:00 库存回写"
+        "已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 物流回写；每日 06:00 库存回写"
     )
     return scheduler
 
