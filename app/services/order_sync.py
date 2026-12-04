@@ -314,6 +314,33 @@ def _is_offline_shop_site(shop_site: str) -> bool:
     return field_text(shop_site).strip() == OFFLINE_SHOP_SITE
 
 
+def _slim_order(order: dict[str, Any]) -> dict[str, Any]:
+    """只保留汇总所需字段。同一 so_id 后出现的版本整单替换，避免重复累加。"""
+    items_out: list[dict[str, Any]] = []
+    items = order.get("items") or []
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            items_out.append(
+                {
+                    "sku_id": item.get("sku_id"),
+                    "name": item.get("name"),
+                    "qty": item.get("qty"),
+                    "amount": item.get("amount"),
+                    "refund_status": item.get("refund_status"),
+                }
+            )
+    return {
+        "so_id": order.get("so_id"),
+        "shop_site": order.get("shop_site"),
+        "modified": order.get("modified"),
+        "pay_date": order.get("pay_date"),
+        "l_id": order.get("l_id") or order.get("logistics_no"),
+        "items": items_out,
+    }
+
+
 def _fetch_orders_serial(
     jst: JushuitanClient,
     begin: str,
@@ -322,9 +349,9 @@ def _fetch_orders_serial(
     request_id: str,
     tracer: _OrderSyncTracer,
 ) -> list[dict[str, Any]]:
+    """分页拉取。so_id 重复时保留最后一版精简记录，不在此处累加数量。"""
     windows = _split_query_windows(begin, end)
-    all_orders: list[dict[str, Any]] = []
-    seen_so: set[str] = set()
+    by_so: dict[str, dict[str, Any]] = {}
 
     for chunk_idx, (win_begin, win_end) in enumerate(windows, start=1):
         logger.info(
@@ -336,7 +363,7 @@ def _fetch_orders_serial(
             win_end,
         )
         page = 1
-        chunk_orders = 0
+        chunk_new = 0
         while True:
             orders, has_next = jst.query_orders(
                 modified_begin=win_begin,
@@ -346,15 +373,11 @@ def _fetch_orders_serial(
             )
             for order in orders:
                 so_id = field_text(order.get("so_id"))
-                if so_id and so_id not in seen_so:
-                    seen_so.add(so_id)
-                    all_orders.append(order)
-                    chunk_orders += 1
-                elif so_id:
-                    for i, existing in enumerate(all_orders):
-                        if field_text(existing.get("so_id")) == so_id:
-                            all_orders[i] = order
-                            break
+                if not so_id:
+                    continue
+                if so_id not in by_so:
+                    chunk_new += 1
+                by_so[so_id] = _slim_order(order)
             if not has_next or not orders:
                 break
             page += 1
@@ -366,13 +389,13 @@ def _fetch_orders_serial(
             chunk=chunk_idx,
             range_begin=win_begin,
             range_end=win_end,
-            new_orders=chunk_orders,
-            total_unique=len(all_orders),
+            new_orders=chunk_new,
+            total_unique=len(by_so),
         )
         if chunk_idx < len(windows):
             time.sleep(CHUNK_DELAY_SECONDS)
 
-    return all_orders
+    return list(by_so.values())
 
 
 def _aggregate_orders(
@@ -489,22 +512,22 @@ def _delete_months_from_feishu(
     """删除飞书表中下单时间属于目标月份的行，并清理索引。"""
     if not month_labels:
         return 0
-    records = feishu.list_all_records(table_id)
     record_ids: list[str] = []
     index_keys: list[str] = []
-    for rec in records:
-        rid = rec.get("record_id")
-        fields = rec.get("fields") or {}
-        if not isinstance(fields, dict) or not rid:
-            continue
-        month = field_text(fields.get(COL_DS_ORDER_DATE))
-        if month not in month_labels:
-            continue
-        record_ids.append(str(rid))
-        shop = field_text(fields.get(COL_DS_SHOP_SITE))
-        sku = field_text(fields.get(COL_DS_SKU_ID))
-        if month and sku:
-            index_keys.append(agg_index_key(month, shop, sku))
+    for page in feishu.iter_record_pages(table_id):
+        for rec in page:
+            rid = rec.get("record_id")
+            fields = rec.get("fields") or {}
+            if not isinstance(fields, dict) or not rid:
+                continue
+            month = field_text(fields.get(COL_DS_ORDER_DATE))
+            if month not in month_labels:
+                continue
+            record_ids.append(str(rid))
+            shop = field_text(fields.get(COL_DS_SHOP_SITE))
+            sku = field_text(fields.get(COL_DS_SKU_ID))
+            if month and sku:
+                index_keys.append(agg_index_key(month, shop, sku))
     deleted = 0
     if record_ids:
         deleted = feishu.batch_delete_records(table_id, record_ids)
@@ -521,32 +544,18 @@ def _create_rows(
 ) -> int:
     if not rows:
         return 0
-    created = feishu.batch_create_records(table_id, rows)
-    # 创建后回查 record_id 写入索引
-    records = feishu.list_all_records(table_id)
+    paired = feishu.batch_create_records_returning(table_id, rows)
     mapping: dict[str, str] = {}
-    target_keys = {
-        agg_index_key(
-            field_text(r.get(COL_DS_ORDER_DATE)),
-            field_text(r.get(COL_DS_SHOP_SITE)),
-            field_text(r.get(COL_DS_SKU_ID)),
-        )
-        for r in rows
-    }
-    for rec in records:
-        rid = rec.get("record_id")
-        fields = rec.get("fields") or {}
-        if not isinstance(fields, dict) or not rid:
-            continue
-        key = agg_index_key(
-            field_text(fields.get(COL_DS_ORDER_DATE)),
-            field_text(fields.get(COL_DS_SHOP_SITE)),
-            field_text(fields.get(COL_DS_SKU_ID)),
-        )
-        if key in target_keys:
-            mapping[key] = str(rid)
+    for src, rid in paired:
+        mapping[
+            agg_index_key(
+                field_text(src.get(COL_DS_ORDER_DATE)),
+                field_text(src.get(COL_DS_SHOP_SITE)),
+                field_text(src.get(COL_DS_SKU_ID)),
+            )
+        ] = rid
     index.set_many(mapping)
-    return created
+    return len(paired)
 
 
 def run_order_sync(
@@ -571,7 +580,8 @@ def run_order_sync(
     - items.refund_status=success 不计入
     - 上线商品名称取 items.name；商品名称不写（飞书自动处理）
     - 下单时间格式：xxxx年xx月（来源 modified）
-    - 写入前删除目标月份已有行再重建（重叠月重写）
+    - 同一 so_id 只保留最后一版，全部拉完再汇总
+    - 查询失败不改飞书；汇总成功后才删除目标月并重写
     """
     request_id = request_id or str(uuid.uuid4())
     table_id = table_id or settings.feishu_table_dianshang
@@ -618,27 +628,13 @@ def run_order_sync(
     )
 
     try:
-        deleted = _delete_months_from_feishu(
-            feishu, table_id, month_label_set, index_store
-        )
-        result.rows_deleted = deleted
-        tracer.record("feishu_delete_months", True, months=month_labels, deleted=deleted)
-    except Exception as e:
-        err = str(e)
-        result.errors.append(f"删除旧月数据失败: {err}")
-        result.message = result.errors[-1]
-        tracer.record("feishu_delete_months", False, error=err)
-        result.steps = tracer.steps
-        return result
-
-    try:
         orders = _fetch_orders_serial(
             jst, modified_begin, modified_end, request_id=request_id, tracer=tracer
         )
     except Exception as e:
         err = str(e)
         result.errors.append(err)
-        result.message = f"订单查询失败: {err}"
+        result.message = f"订单查询失败，未修改飞书: {err}"
         tracer.record("jst_orders", False, error=err)
         result.steps = tracer.steps
         return result
@@ -668,6 +664,22 @@ def run_order_sync(
         orders=len(orders),
         multi_tracking_rows=multi_tracking,
     )
+    # 汇总已完成，释放订单明细，后续只保留聚合结果
+    del orders
+
+    try:
+        deleted = _delete_months_from_feishu(
+            feishu, table_id, month_label_set, index_store
+        )
+        result.rows_deleted = deleted
+        tracer.record("feishu_delete_months", True, months=month_labels, deleted=deleted)
+    except Exception as e:
+        err = str(e)
+        result.errors.append(f"删除旧月数据失败，未写入新数据: {err}")
+        result.message = result.errors[-1]
+        tracer.record("feishu_delete_months", False, error=err)
+        result.steps = tracer.steps
+        return result
 
     if not groups:
         result.message = (

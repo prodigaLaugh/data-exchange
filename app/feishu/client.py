@@ -186,8 +186,10 @@ class FeishuClient:
         data = body.get("data")
         return data if isinstance(data, dict) else {}
 
-    def list_all_records(self, table_id: str, *, page_size: int = 500) -> list[dict[str, Any]]:
-        records: list[dict[str, Any]] = []
+    def iter_record_pages(
+        self, table_id: str, *, page_size: int = 500
+    ):
+        """按页产出记录，调用方用完一页即可丢弃。"""
         page_token: str | None = None
         while True:
             params: dict[str, Any] = {"page_size": page_size}
@@ -199,13 +201,18 @@ class FeishuClient:
                 params=params,
             )
             items = data.get("items") or []
-            if isinstance(items, list):
-                records.extend([r for r in items if isinstance(r, dict)])
+            page = [r for r in items if isinstance(r, dict)] if isinstance(items, list) else []
+            yield page
             if not data.get("has_more"):
                 break
             page_token = data.get("page_token")
             if not page_token:
                 break
+
+    def list_all_records(self, table_id: str, *, page_size: int = 500) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for page in self.iter_record_pages(table_id, page_size=page_size):
+            records.extend(page)
         return records
 
     def batch_update_records(
@@ -249,6 +256,35 @@ class FeishuClient:
             )
             created += len(chunk)
         return created
+
+    def batch_create_records_returning(
+        self,
+        table_id: str,
+        rows: list[dict[str, Any]],
+        *,
+        chunk_size: int = 500,
+    ) -> list[tuple[dict[str, Any], str]]:
+        """创建记录并返回 (写入字段, record_id)，顺序与 rows 一致。"""
+        if not rows:
+            return []
+        paired: list[tuple[dict[str, Any], str]] = []
+        for i in range(0, len(rows), chunk_size):
+            chunk = rows[i : i + chunk_size]
+            data = self._request(
+                "POST",
+                f"/bitable/v1/apps/{self._app_token}/tables/{table_id}/records/batch_create",
+                json_body={"records": [{"fields": f} for f in chunk]},
+            )
+            returned = data.get("records") or []
+            if not isinstance(returned, list):
+                returned = []
+            for src, rec in zip(chunk, returned):
+                rid = ""
+                if isinstance(rec, dict):
+                    rid = str(rec.get("record_id") or rec.get("id") or "").strip()
+                if rid:
+                    paired.append((src, rid))
+        return paired
 
     def batch_delete_records(
         self,
