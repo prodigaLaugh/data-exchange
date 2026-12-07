@@ -36,6 +36,7 @@ PAGE_DELAY_SECONDS = 1.0
 LOGISTIC_BATCH_SIZE = 50
 LOGISTIC_DELAY_SECONDS = 1.0
 REFUND_STATUS_SUCCESS = "success"
+OFFLINE_SHOP_SITE = "线下店铺"
 
 # 聚合主键：下单月份 + 电商平台 + 69码
 _AggKey = tuple[str, str, str]
@@ -328,6 +329,7 @@ def _slim_order(order: dict[str, Any]) -> dict[str, Any]:
     return {
         "so_id": order.get("so_id"),
         "shop_site": order.get("shop_site"),
+        "shop_name": order.get("shop_name"),
         "modified": order.get("modified"),
         "pay_date": order.get("pay_date"),
         "l_id": order.get("l_id") or order.get("logistics_no"),
@@ -392,12 +394,21 @@ def _fetch_orders_serial(
     return list(by_so.values())
 
 
+def _platform_label(order: dict[str, Any]) -> str:
+    """电商平台：线下店铺写成真实店铺名，其它站点仍用 shop_site。"""
+    shop_site = field_text(order.get("shop_site"))
+    if shop_site == OFFLINE_SHOP_SITE:
+        return field_text(order.get("shop_name")) or shop_site
+    return shop_site
+
+
 def _aggregate_orders(
     orders: list[dict[str, Any]],
     month_labels: set[str],
 ) -> dict[_AggKey, dict[str, Any]]:
     """
-    按「年月份 + shop_site + sku_id」聚合（三者唯一确定一行）。
+    按「年月份 + 电商平台 + sku_id」聚合（三者唯一确定一行）。
+    电商平台：shop_site 为「线下店铺」时用 shop_name，否则用 shop_site。
 
     快递单号归属规则（按订单→商品）：
     - 订单快递单号只归到该订单里实际包含的 SKU
@@ -405,7 +416,7 @@ def _aggregate_orders(
       → (月,Shop,A)=K1、K2；(月,Shop,B)=K1；(月,Shop,C)=K2
 
     其它：销量/实收金额累加；refund_status=success 商品不计；
-    线下店铺与其它 shop_site 一样计入；上线商品名称取 items.name。
+    上线商品名称取 items.name。
     """
     groups: dict[_AggKey, dict[str, Any]] = {}
     so_id_lists: dict[_AggKey, list[str]] = {}
@@ -413,7 +424,7 @@ def _aggregate_orders(
     pay_date_lists: dict[_AggKey, list[str]] = {}
 
     for order in orders:
-        shop_site = field_text(order.get("shop_site"))
+        shop_site = _platform_label(order)
         order_dt = _parse_order_datetime(order.get("modified"))
         if not order_dt:
             continue
@@ -565,7 +576,8 @@ def run_order_sync(
     """
     按月聚合订单写入飞书：
     - 查询 status=Sent（含 shop_site=线下店铺）
-    - 维度：年月份 + shop_site + sku_id 唯一一行；销量/实收金额累加
+    - 维度：年月份 + 电商平台 + sku_id 唯一一行；销量/实收金额累加
+    - 电商平台：线下店铺写 shop_name（如微信小程序），其它站点写 shop_site
     - 快递单号：只归到「该订单包含的 SKU」；同 SKU 跨单用「、」合并
       （例：单1含A/B→K1，单2含A/C→K2 ⇒ A=K1、K2；B=K1；C=K2）
     - 线上订单号、付款日期同样按 SKU 归属合并

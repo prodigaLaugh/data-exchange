@@ -178,7 +178,7 @@ def _query_in_chunks(
 def _write_qty(feishu: FeishuClient, table_id: str, record_id: str, qty: int) -> None:
     feishu.batch_update_records(
         table_id,
-        [{"record_id": record_id, "fields": {COL_INV_QTY: value}}],
+        [{"record_id": record_id, "fields": {COL_INV_QTY: qty}}],
     )
 
 
