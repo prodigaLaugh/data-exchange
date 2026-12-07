@@ -36,7 +36,6 @@ PAGE_DELAY_SECONDS = 1.0
 LOGISTIC_BATCH_SIZE = 50
 LOGISTIC_DELAY_SECONDS = 1.0
 REFUND_STATUS_SUCCESS = "success"
-OFFLINE_SHOP_SITE = "线下店铺"
 
 # 聚合主键：下单月份 + 电商平台 + 69码
 _AggKey = tuple[str, str, str]
@@ -309,11 +308,6 @@ def _is_refund_success(item: dict[str, Any]) -> bool:
     return field_text(item.get("refund_status")).strip().lower() == REFUND_STATUS_SUCCESS
 
 
-def _is_offline_shop_site(shop_site: str) -> bool:
-    """shop_site 为「线下店铺」的订单不参与电商统计。"""
-    return field_text(shop_site).strip() == OFFLINE_SHOP_SITE
-
-
 def _slim_order(order: dict[str, Any]) -> dict[str, Any]:
     """只保留汇总所需字段。同一 so_id 后出现的版本整单替换，避免重复累加。"""
     items_out: list[dict[str, Any]] = []
@@ -411,7 +405,7 @@ def _aggregate_orders(
       → (月,Shop,A)=K1、K2；(月,Shop,B)=K1；(月,Shop,C)=K2
 
     其它：销量/实收金额累加；refund_status=success 商品不计；
-    线下店铺整单跳过；上线商品名称取 items.name。
+    线下店铺与其它 shop_site 一样计入；上线商品名称取 items.name。
     """
     groups: dict[_AggKey, dict[str, Any]] = {}
     so_id_lists: dict[_AggKey, list[str]] = {}
@@ -420,8 +414,6 @@ def _aggregate_orders(
 
     for order in orders:
         shop_site = field_text(order.get("shop_site"))
-        if _is_offline_shop_site(shop_site):
-            continue
         order_dt = _parse_order_datetime(order.get("modified"))
         if not order_dt:
             continue
@@ -572,7 +564,7 @@ def run_order_sync(
 ) -> OrderSyncResult:
     """
     按月聚合订单写入飞书：
-    - 查询 status=Sent（线下店按 shop_site=线下店铺 过滤）
+    - 查询 status=Sent（含 shop_site=线下店铺）
     - 维度：年月份 + shop_site + sku_id 唯一一行；销量/实收金额累加
     - 快递单号：只归到「该订单包含的 SKU」；同 SKU 跨单用「、」合并
       （例：单1含A/B→K1，单2含A/C→K2 ⇒ A=K1、K2；B=K1；C=K2）
