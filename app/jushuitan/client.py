@@ -248,7 +248,7 @@ class JushuitanClient:
             "modified_end": modified_end,
             "page_index": page_index,
             "page_size": page_size,
-            # 只要已发货；线下店铺与其它站点一样参与统计
+            # 只要已发货。线下店铺仅「微信小程序」在业务侧保留，接口不能按店铺名排除其它线下店
             "status": "Sent",
         }
         data = self._biz_post("/open/orders/single/query", biz)

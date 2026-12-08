@@ -37,6 +37,7 @@ LOGISTIC_BATCH_SIZE = 50
 LOGISTIC_DELAY_SECONDS = 1.0
 REFUND_STATUS_SUCCESS = "success"
 OFFLINE_SHOP_SITE = "线下店铺"
+WECHAT_MINI_SHOP_NAME = "微信小程序"
 
 # 聚合主键：下单月份 + 电商平台 + 69码
 _AggKey = tuple[str, str, str]
@@ -337,6 +338,14 @@ def _slim_order(order: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _include_in_stats(order: dict[str, Any]) -> bool:
+    """线上店铺都要；线下店铺只保留店铺名称为微信小程序的单。"""
+    shop_site = field_text(order.get("shop_site")).strip()
+    if shop_site != OFFLINE_SHOP_SITE:
+        return True
+    return field_text(order.get("shop_name")).strip() == WECHAT_MINI_SHOP_NAME
+
+
 def _fetch_orders_serial(
     jst: JushuitanClient,
     begin: str,
@@ -370,6 +379,9 @@ def _fetch_orders_serial(
             for order in orders:
                 so_id = field_text(order.get("so_id"))
                 if not so_id:
+                    continue
+                if not _include_in_stats(order):
+                    by_so.pop(so_id, None)
                     continue
                 if so_id not in by_so:
                     chunk_new += 1
@@ -409,6 +421,7 @@ def _aggregate_orders(
     """
     按「年月份 + 电商平台 + sku_id」聚合（三者唯一确定一行）。
     电商平台：shop_site 为「线下店铺」时用 shop_name，否则用 shop_site。
+    线下店铺只统计店铺名称为「微信小程序」的订单，其它线下店整单不计入。
 
     快递单号归属规则（按订单→商品）：
     - 订单快递单号只归到该订单里实际包含的 SKU
@@ -424,6 +437,8 @@ def _aggregate_orders(
     pay_date_lists: dict[_AggKey, list[str]] = {}
 
     for order in orders:
+        if not _include_in_stats(order):
+            continue
         shop_site = _platform_label(order)
         order_dt = _parse_order_datetime(order.get("modified"))
         if not order_dt:
@@ -575,9 +590,9 @@ def run_order_sync(
 ) -> OrderSyncResult:
     """
     按月聚合订单写入飞书：
-    - 查询 status=Sent（含 shop_site=线下店铺）
+    - 查询 status=Sent；线上店铺全部计入，线下店铺只计入店铺名称为微信小程序
     - 维度：年月份 + 电商平台 + sku_id 唯一一行；销量/实收金额累加
-    - 电商平台：线下店铺写 shop_name（如微信小程序），其它站点写 shop_site
+    - 电商平台：微信小程序写店铺名，其它线上站点写 shop_site
     - 快递单号：只归到「该订单包含的 SKU」；同 SKU 跨单用「、」合并
       （例：单1含A/B→K1，单2含A/C→K2 ⇒ A=K1、K2；B=K1；C=K2）
     - 线上订单号、付款日期同样按 SKU 归属合并
