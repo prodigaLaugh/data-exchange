@@ -24,6 +24,7 @@ from app.request_log import (
 from app.scheduler import shutdown_scheduler, start_scheduler
 from app.services.batch_push import BatchPushResult, run_batch_push
 from app.services.inventory_sync import run_inventory_sync, run_single_inventory_sync
+from app.services.oem_push import run_oem_push
 from app.services.order_sync import months_in_year, previous_three_months, run_order_sync
 from app.services.single_push import SinglePushResult, run_single_push
 from app.order_line_index import OrderLineIndexStore
@@ -300,6 +301,80 @@ def push_jushuitan(
             },
         )
         log_request_failure(request, response.model_dump(), trace_file="single-push")
+        return response
+    finally:
+        if _debouncer is not None:
+            _debouncer.end(debounce_key)
+
+
+@app.post("/api/v1/oem/push", response_model=SinglePushResponse)
+def push_oem(
+    request: Request,
+    recordId: Annotated[str | None, Query(description="飞书 record_id")] = None,
+    record_id_query: Annotated[str | None, Query(alias="record_id")] = None,
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> SinglePushResponse:
+    """OEM 快递发货单行推送。一行即一单，无子表。"""
+    record_id = resolve_record_id(
+        request,
+        query_record_id=recordId,
+        query_record_id_snake=record_id_query,
+    )
+    if not record_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "recordId 不能为空",
+                "hint": '请传 JSON：{"recordId":"recXXX"}，或 URL：?recordId=recXXX',
+            },
+        )
+
+    feishu, jst = _clients(settings)
+    push_state = PushStateStore(settings.push_state_file)
+    request_id = str(uuid.uuid4())
+    debounce_key = f"oem:{record_id}"
+    if _debouncer is None or not _debouncer.try_begin(debounce_key):
+        debounced = SinglePushResponse(
+            ok=False,
+            request_id=request_id,
+            debounced=True,
+            message="该订单正在处理中，请稍后再试",
+        )
+        log_request_failure(request, debounced.model_dump(), trace_file="oem-push")
+        return debounced
+
+    try:
+        try:
+            result = run_oem_push(
+                record_id=record_id,
+                feishu=feishu,
+                jst=jst,
+                settings=settings,
+                push_state=push_state,
+                request_id=request_id,
+            )
+        except Exception as e:
+            logger.exception("OEM 推送异常 record_id=%s request_id=%s", record_id, request_id)
+            raise HTTPException(
+                status_code=502,
+                detail={"request_id": request_id, "error": str(e)},
+            ) from e
+        response = SinglePushResponse(
+            ok=result.ok,
+            request_id=result.request_id,
+            message=result.message,
+            detail={
+                "build": "oem-push-v1",
+                "record_id": result.record_id,
+                "so_id": result.so_id,
+                "table_id": settings.feishu_table_oem,
+                "skipped_jst": result.skipped_jst,
+                "jst_response": result.jst_response,
+                "errors": result.errors,
+            },
+        )
+        log_request_failure(request, response.model_dump(), trace_file="oem-push")
         return response
     finally:
         if _debouncer is not None:

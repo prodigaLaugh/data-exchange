@@ -49,6 +49,18 @@ COL_DS_SO_ID = "线上订单号"  # so_id
 COL_DS_TRACKING_NO = "快递单号"  # l_id
 COL_DS_PAY_DATE = "付款日期"  # pay_date
 
+# OEM 快递发货（一行一单，无子表）
+COL_OEM_APPLY_NO = "申请编码"
+COL_OEM_ORDER_DATE = "下单时间"
+COL_OEM_ADDRESS = "快递地址"
+COL_OEM_PUSH_STATUS = "推送状态"
+COL_OEM_SYNC_TIME = "同步时间"
+COL_OEM_FAIL_REASON = "失败原因"
+COL_OEM_TRACKING_NO = "快递单号"
+COL_OEM_BARCODE = "商品名称"  # 单元格内容是 69 码
+COL_OEM_SHOP_ID = "店铺编码"
+COL_OEM_REMARK = "备注"
+
 # 兼容旧列名常量（历史代码/文档引用）
 COL_DS_SHOP_NAME = "店铺名称"
 COL_DS_STATUS = "状态"

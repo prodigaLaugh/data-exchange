@@ -7,9 +7,9 @@ from typing import Any
 
 from app.config import Settings
 from app.feishu.client import FeishuClient
-from app.fields import COL_ORDER_NO, COL_SYNC_STATUS, COL_TRACKING_NO, field_text
+from app.fields import COL_SYNC_STATUS, COL_TRACKING_NO, field_text, row_so_id
 from app.jushuitan.client import JushuitanClient
-from app.services.batch_push import _index_by_order_no
+from app.services.batch_push import TableRow
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,30 @@ class _LogisticsTracer:
         )
 
 
+def _index_orders(
+    records: list[dict[str, Any]],
+    *,
+    order_field: str | None,
+) -> dict[str, list[TableRow]]:
+    index: dict[str, list[TableRow]] = {}
+    for rec in records:
+        record_id = str(rec.get("record_id") or "")
+        fields = rec.get("fields") or {}
+        if not record_id or not isinstance(fields, dict):
+            continue
+        order_no = (
+            field_text(fields.get(order_field))
+            if order_field
+            else row_so_id(fields)
+        )
+        if not order_no:
+            continue
+        index.setdefault(order_no, []).append(
+            TableRow(record_id=record_id, order_no=order_no, fields=fields)
+        )
+    return index
+
+
 def run_logistics_sync(
     *,
     feishu: FeishuClient,
@@ -56,6 +80,9 @@ def run_logistics_sync(
     settings: Settings,
     table_id: str | None = None,
     request_id: str | None = None,
+    status_field: str = COL_SYNC_STATUS,
+    tracking_field: str = COL_TRACKING_NO,
+    order_field: str | None = None,
 ) -> LogisticsSyncResult:
     """
     读取文创表「同步成功」且快递单号为空的订单，查聚水潭物流并回写飞书。
@@ -78,14 +105,14 @@ def run_logistics_sync(
 
     records = feishu.list_all_records(table_id)
     result.total_rows = len(records)
-    index = _index_by_order_no(records)
+    index = _index_orders(records, order_field=order_field)
 
     eligible_so_ids: list[str] = []
     seen: set[str] = set()
     for rows in index.values():
         for row in rows:
-            status = field_text(row.fields.get(COL_SYNC_STATUS))
-            tracking = field_text(row.fields.get(COL_TRACKING_NO))
+            status = field_text(row.fields.get(status_field))
+            tracking = field_text(row.fields.get(tracking_field))
             if status != settings.sync_status_success or tracking:
                 continue
             if row.order_no in seen:
@@ -166,7 +193,7 @@ def run_logistics_sync(
             feishu_updates.append(
                 {
                     "record_id": row.record_id,
-                    "fields": {COL_TRACKING_NO: tracking_no},
+                    "fields": {tracking_field: tracking_no},
                 }
             )
             updated_rows += 1

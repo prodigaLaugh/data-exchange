@@ -11,6 +11,7 @@ from app.feishu.client import FeishuClient
 from app.jushuitan.client import JushuitanClient
 from app.order_line_index import OrderLineIndexStore
 from app.services.inventory_sync import run_inventory_sync
+from app.fields import COL_OEM_APPLY_NO, COL_OEM_PUSH_STATUS, COL_OEM_TRACKING_NO
 from app.services.logistics_sync import run_logistics_sync
 from app.services.order_sync import run_monthly_order_sync
 
@@ -117,6 +118,39 @@ def _logistics_job() -> None:
         )
 
 
+def _oem_logistics_job() -> None:
+    settings = get_settings()
+    feishu, jst = _build_clients(settings)
+    try:
+        result = run_logistics_sync(
+            feishu=feishu,
+            jst=jst,
+            settings=settings,
+            table_id=settings.feishu_table_oem,
+            status_field=COL_OEM_PUSH_STATUS,
+            tracking_field=COL_OEM_TRACKING_NO,
+            order_field=COL_OEM_APPLY_NO,
+        )
+        if result.errors:
+            log_failure(
+                request_url="scheduler://oem_logistics_sync",
+                request_method="JOB",
+                response={
+                    "message": result.message,
+                    "request_id": result.request_id,
+                    "table_id": result.table_id,
+                    "errors": result.errors,
+                },
+            )
+    except Exception as e:
+        logger.exception("OEM 快递单号回写失败")
+        log_failure(
+            request_url="scheduler://oem_logistics_sync",
+            request_method="JOB",
+            response={"error": str(e)},
+        )
+
+
 def start_scheduler() -> BackgroundScheduler:
     global _scheduler
     if _scheduler is not None:
@@ -135,6 +169,12 @@ def start_scheduler() -> BackgroundScheduler:
         replace_existing=True,
     )
     scheduler.add_job(
+        _oem_logistics_job,
+        CronTrigger(hour=1, minute=0),
+        id="oem_logistics_sync",
+        replace_existing=True,
+    )
+    scheduler.add_job(
         _inventory_sync_job,
         CronTrigger(hour=6, minute=0),
         id="inventory_sync",
@@ -143,7 +183,8 @@ def start_scheduler() -> BackgroundScheduler:
     scheduler.start()
     _scheduler = scheduler
     logger.info(
-        "已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 物流回写；每日 06:00 库存回写"
+        "已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 文创物流回写；"
+        "每日 01:00 OEM 快递单号回写；每日 06:00 库存回写"
     )
     return scheduler
 
