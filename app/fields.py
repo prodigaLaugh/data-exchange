@@ -40,6 +40,7 @@ COL_SUB_ORDER_NO = "订单编号"
 COL_DS_ORDER_DATE = "下单时间"  # 格式：xxxx年xx月，取订单 modified 年月
 COL_DS_SHOP_SITE = "电商平台"
 COL_DS_SKU_ID = "69码"
+COL_DS_STYLE_CODE = "款式编码"  # items.i_id
 COL_DS_QTY = "销量"
 COL_DS_AMOUNT = "实收金额"
 COL_DS_ITEM_NAME = "商品名称"  # 飞书自动处理，同步不写

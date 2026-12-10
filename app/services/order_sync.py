@@ -18,6 +18,7 @@ from app.fields import (
     COL_DS_QTY,
     COL_DS_SHOP_SITE,
     COL_DS_SKU_ID,
+    COL_DS_STYLE_CODE,
     COL_DS_SO_ID,
     COL_DS_TRACKING_NO,
     field_int,
@@ -321,6 +322,7 @@ def _slim_order(order: dict[str, Any]) -> dict[str, Any]:
             items_out.append(
                 {
                     "sku_id": item.get("sku_id"),
+                    "i_id": item.get("i_id"),
                     "name": item.get("name"),
                     "qty": item.get("qty"),
                     "amount": item.get("amount"),
@@ -470,12 +472,15 @@ def _aggregate_orders(
                     "qty": 0,
                     "amount": 0.0,
                     "name": field_text(item.get("name")),
+                    "i_id": field_text(item.get("i_id")),
                 }
                 per_sku[sku_id] = slot
             slot["qty"] += field_int(item.get("qty"))
             slot["amount"] = round(float(slot["amount"]) + field_money(item.get("amount")), 2)
             if not slot["name"]:
                 slot["name"] = field_text(item.get("name"))
+            if not slot["i_id"]:
+                slot["i_id"] = field_text(item.get("i_id"))
 
         for sku_id, slot in per_sku.items():
             key = (month_label, shop_site, sku_id)
@@ -484,6 +489,7 @@ def _aggregate_orders(
                     COL_DS_ORDER_DATE: month_label,
                     COL_DS_SHOP_SITE: shop_site,
                     COL_DS_SKU_ID: sku_id,
+                    COL_DS_STYLE_CODE: slot["i_id"],
                     COL_DS_ONLINE_PRODUCT_NAME: slot["name"],
                     COL_DS_QTY: 0,
                     COL_DS_AMOUNT: 0.0,
@@ -498,6 +504,8 @@ def _aggregate_orders(
             )
             if slot["name"] and not groups[key].get(COL_DS_ONLINE_PRODUCT_NAME):
                 groups[key][COL_DS_ONLINE_PRODUCT_NAME] = slot["name"]
+            if slot["i_id"] and not groups[key].get(COL_DS_STYLE_CODE):
+                groups[key][COL_DS_STYLE_CODE] = slot["i_id"]
 
             # 本单快递单号 / 线上订单号：每个「订单×SKU」只记一次
             _append_unique(so_id_lists[key], so_id)
@@ -597,7 +605,7 @@ def run_order_sync(
       （例：单1含A/B→K1，单2含A/C→K2 ⇒ A=K1、K2；B=K1；C=K2）
     - 线上订单号、付款日期同样按 SKU 归属合并
     - items.refund_status=success 不计入
-    - 上线商品名称取 items.name；商品名称不写（飞书自动处理）
+    - 上线商品名称取 items.name；款式编码取 items.i_id；商品名称不写（飞书自动处理）
     - 下单时间格式：xxxx年xx月（来源 modified）
     - 同一 so_id 只保留最后一版，全部拉完再汇总
     - 查询失败不改飞书；汇总成功后才删除目标月并重写
