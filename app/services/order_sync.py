@@ -283,6 +283,8 @@ def _enrich_orders_with_logistics(
 def _parse_order_datetime(value: Any) -> datetime | None:
     if value is None:
         return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo else value
     if isinstance(value, (int, float)):
         ts = float(value)
         if ts > 1e12:

@@ -4,6 +4,7 @@ import logging
 import threading
 import time
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -32,6 +33,17 @@ class FeishuApiError(Exception):
 
 # 飞书多维表日期类字段 type：5=日期, 1001=创建时间, 1002=最后更新时间
 _DATETIME_FIELD_TYPES = frozenset({5, 1001, 1002})
+
+
+def _extra_from_download_url(download_url: str) -> str | None:
+    """从附件 url/tmp_url 中取出 extra 查询参数。"""
+    text = (download_url or "").strip()
+    if not text:
+        return None
+    query = parse_qs(urlparse(text).query)
+    values = query.get("extra") or []
+    extra = values[0].strip() if values else ""
+    return extra or None
 
 
 class FeishuClient:
@@ -308,6 +320,91 @@ class FeishuClient:
             )
             deleted += len(chunk)
         return deleted
+
+    def download_media(
+        self,
+        file_token: str,
+        *,
+        extra: str | None = None,
+        download_url: str | None = None,
+    ) -> bytes:
+        """
+        下载多维表格附件。
+        开启高级权限时，查询记录返回的 url 里会带 extra，下载时必须原样带上。
+        """
+        token_value = (file_token or "").strip()
+        if not token_value:
+            raise FeishuApiError("附件 file_token 为空")
+
+        extra_value = (extra or "").strip() or None
+        if not extra_value and download_url:
+            extra_value = _extra_from_download_url(download_url)
+
+        path = f"/drive/v1/medias/{token_value}/download"
+        url = f"{FEISHU_BASE}{path}"
+        params = {"extra": extra_value} if extra_value else None
+        last_error: Exception | None = None
+        for attempt in range(1, _GET_RETRY_ATTEMPTS + 1):
+            try:
+                with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+                    token = self._ensure_token(client)
+                    resp = client.get(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json; charset=utf-8",
+                        },
+                        params=params,
+                    )
+                    if resp.status_code in _GET_RETRY_STATUS and attempt < _GET_RETRY_ATTEMPTS:
+                        logger.warning(
+                            "飞书下载附件返回 %s，第 %s/%s 次重试 file_token=%s",
+                            resp.status_code,
+                            attempt,
+                            _GET_RETRY_ATTEMPTS,
+                            token_value,
+                        )
+                        time.sleep(attempt)
+                        continue
+                    if resp.status_code == 400 and not extra_value and download_url:
+                        retry_extra = _extra_from_download_url(download_url)
+                        if retry_extra:
+                            extra_value = retry_extra
+                            params = {"extra": extra_value}
+                            continue
+                    if resp.status_code >= 400:
+                        raise FeishuApiError(
+                            f"下载附件失败 HTTP {resp.status_code}: {resp.text[:300]}",
+                            raw={"status": resp.status_code, "file_token": token_value},
+                        )
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if "application/json" in content_type:
+                        try:
+                            body = resp.json()
+                        except ValueError:
+                            body = {"msg": resp.text[:300]}
+                        code = body.get("code") if isinstance(body, dict) else None
+                        msg = str((body or {}).get("msg") or "下载附件失败")
+                        if is_token_refresh_error(code, msg) and attempt < _GET_RETRY_ATTEMPTS:
+                            with httpx.Client(timeout=30.0) as token_client:
+                                self._invalidate_token()
+                                self._ensure_token(token_client, force=True)
+                            continue
+                        raise FeishuApiError(format_feishu_error(code, msg), code=code, raw=body)
+                    return resp.content
+            except httpx.HTTPError as e:
+                last_error = e
+                if attempt < _GET_RETRY_ATTEMPTS:
+                    logger.warning(
+                        "飞书下载附件失败，第 %s/%s 次重试: %s",
+                        attempt,
+                        _GET_RETRY_ATTEMPTS,
+                        e,
+                    )
+                    time.sleep(attempt)
+                    continue
+                raise
+        raise last_error or FeishuApiError(f"下载附件失败: {token_value}")
 
     def get_record(self, table_id: str, record_id: str) -> dict[str, Any]:
         data = self._request(

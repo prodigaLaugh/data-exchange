@@ -1,0 +1,3197 @@
+【请填写：软件全称】 【请填写：版本号】    第 1 页
+------------------------------------------------------------------------
+# ----- run.py -----
+"""本地启动：python run.py"""
+
+import uvicorn
+
+if __name__ == "__main__":
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+
+# ----- app/__init__.py -----
+"""飞书 ↔ 聚水潭 对接服务。"""
+
+# ----- app/config.py -----
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _abs_path(value: str) -> str:
+    path = Path(value)
+    if path.is_absolute():
+        return str(path)
+    return str((_PROJECT_ROOT / path).resolve())
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    feishu_app_id: str = Field(..., alias="FEISHU_APP_ID")
+    feishu_app_secret: str = Field(..., alias="FEISHU_APP_SECRET")
+    feishu_app_token: str = Field(..., alias="FEISHU_APP_TOKEN")
+    feishu_table_wenchuang: str = Field(..., alias="FEISHU_TABLE_WENCHUANG")
+    # 关联子表 table_id；不填则从父表「关联文创营收」字段元数据自动解析
+    feishu_table_wenchuang_items: str = Field("", alias="FEISHU_TABLE_WENCHUANG_ITEMS")
+    feishu_table_dianshang: str = Field(..., alias="FEISHU_TABLE_DIANSHANG")
+    feishu_table_kucun: str = Field(..., alias="FEISHU_TABLE_KUCUN")
+    feishu_table_oem: str = Field(..., alias="FEISHU_TABLE_OEM")
+
+    jst_app_key: str = Field(..., alias="JST_APP_KEY")
+    jst_app_secret: str = Field(..., alias="JST_APP_SECRET")
+    jst_token_file: str = Field("data/jushuitan_token.json", alias="JST_TOKEN_FILE")
+    push_state_file: str = Field("data/push_state.json", alias="PUSH_STATE_FILE")
+    order_line_index_file: str = Field(
+
+
+【请填写：软件全称】 【请填写：版本号】    第 2 页
+------------------------------------------------------------------------
+        "data/order_line_index.json", alias="ORDER_LINE_INDEX_FILE"
+    )
+
+    submit_api_key: str = Field(..., alias="SUBMIT_API_KEY")
+    debounce_seconds: int = Field(30, alias="DEBOUNCE_SECONDS")
+    log_level: str = Field("INFO", alias="LOG_LEVEL")
+    log_dir: str = Field("logs", alias="LOG_DIR")
+
+    sync_status_success: str = Field("同步成功", alias="SYNC_STATUS_SUCCESS")
+    sync_status_failed: str = Field("同步失败", alias="SYNC_STATUS_FAILED")
+    sync_status_pending: str = Field("待同步", alias="SYNC_STATUS_PENDING")
+    # True=飞书「同步时间」为日期字段(写毫秒)；False=文本字段(写 YYYY-MM-DD HH:mm:ss)
+    sync_time_use_ms: bool = Field(False, alias="SYNC_TIME_USE_MS")
+    # 飞书父表失败原因列名（表里没有「同步原因」时用「失败原因」）
+    feishu_col_sync_reason: str = Field("失败原因", alias="FEISHU_COL_SYNC_REASON")
+
+    @model_validator(mode="after")
+    def _resolve_paths(self) -> "Settings":
+        object.__setattr__(self, "log_dir", _abs_path(self.log_dir))
+        object.__setattr__(self, "jst_token_file", _abs_path(self.jst_token_file))
+        object.__setattr__(self, "push_state_file", _abs_path(self.push_state_file))
+        object.__setattr__(
+            self, "order_line_index_file", _abs_path(self.order_line_index_file)
+        )
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+# ----- app/main.py -----
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from pydantic import AliasChoices, BaseModel, Field
+
+from app.config import Settings, get_settings
+from app.debounce import Debouncer
+from app.failure_log import log_failure, set_log_dir, verify_log_dir_writable
+from app.feishu.client import FeishuClient
+from app.jushuitan.client import JushuitanClient
+from app.request_log import (
+
+
+【请填写：软件全称】 【请填写：版本号】    第 3 页
+------------------------------------------------------------------------
+    RequestBodyMiddleware,
+    log_request_failure,
+    register_exception_handlers,
+    resolve_record_id,
+)
+from app.scheduler import shutdown_scheduler, start_scheduler
+from app.services.batch_push import BatchPushResult, run_batch_push
+from app.services.inventory_sync import run_inventory_sync, run_single_inventory_sync
+from app.services.oem_push import run_oem_push
+from app.services.order_sync import months_in_year, previous_three_months, run_order_sync
+from app.services.single_push import SinglePushResult, run_single_push
+from app.order_line_index import OrderLineIndexStore
+from app.push_state import PushStateStore
+
+logger = logging.getLogger(__name__)
+_debouncer: Debouncer | None = None
+_order_sync_lock = threading.Lock()
+_order_sync_running = False
+_order_sync_request_id: str | None = None
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    set_log_dir(settings.log_dir)
+    setup_logging(settings.log_level)
+    Path(settings.log_dir).mkdir(parents=True, exist_ok=True)
+    verify_log_dir_writable()
+    global _debouncer
+    _debouncer = Debouncer(settings.debounce_seconds)
+    start_scheduler()
+    logger.info("服务已启动，日志目录: %s", settings.log_dir)
+    yield
+    shutdown_scheduler()
+    logger.info("服务已停止")
+
+
+app = FastAPI(
+    title="飞书多维表 ↔ 聚水潭对接",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+register_exception_handlers(app)
+
+
+【请填写：软件全称】 【请填写：版本号】    第 4 页
+------------------------------------------------------------------------
+app.add_middleware(RequestBodyMiddleware)
+
+
+class BatchPushRequest(BaseModel):
+    tableId: str = Field(..., description="飞书多维表格 table_id")
+
+
+class SinglePushRequest(BaseModel):
+    """OpenAPI 文档用；实际接口也支持 query / form 传 recordId。"""
+    record_id: str = Field(
+        ...,
+        validation_alias=AliasChoices("recordId", "record_id"),
+        description="飞书父表 record_id",
+    )
+
+
+class BatchPushResponse(BaseModel):
+    ok: bool
+    request_id: str
+    debounced: bool = False
+    message: str
+    detail: dict[str, Any] | None = None
+
+
+class OrderSyncResponse(BaseModel):
+    ok: bool
+    request_id: str
+    message: str
+    detail: dict[str, Any] | None = None
+
+
+class OrderSyncRequest(BaseModel):
+    """手动同步聚水潭订单月度统计到飞书电商表。"""
+    year: int | None = Field(
+        None,
+        description="同步指定年份全部月份；不传则统计上三个自然月",
+    )
+    tableId: str | None = Field(None, description="飞书 table_id，默认 FEISHU_TABLE_DIANSHANG")
+
+
+class SinglePushResponse(BaseModel):
+    ok: bool
+    request_id: str
+    debounced: bool = False
+    message: str
+    detail: dict[str, Any] | None = None
+
+
+def verify_submit_key(
+    x_submit_api_key: Annotated[str | None, Header()] = None,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 5 页
+------------------------------------------------------------------------
+    settings: Settings = Depends(get_settings),
+) -> None:
+    if not x_submit_api_key or x_submit_api_key != settings.submit_api_key:
+        logger.warning("拒绝未授权请求")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+
+def _clients(settings: Settings) -> tuple[FeishuClient, JushuitanClient]:
+    feishu = FeishuClient(
+        settings.feishu_app_id,
+        settings.feishu_app_secret,
+        settings.feishu_app_token,
+    )
+    jst = JushuitanClient(
+        settings.jst_app_key,
+        settings.jst_app_secret,
+        settings.jst_token_file,
+    )
+    return feishu, jst
+
+
+@app.get("/health")
+def health(settings: Settings = Depends(get_settings)) -> dict[str, str]:
+    return {"status": "ok", "log_dir": settings.log_dir}
+
+
+@app.post("/api/v1/batch-push", response_model=BatchPushResponse)
+def batch_push(
+    request: Request,
+    body: BatchPushRequest,
+    _: Annotated[None, Depends(verify_submit_key)],
+    settings: Settings = Depends(get_settings),
+) -> BatchPushResponse:
+    table_id = body.tableId.strip()
+    if not table_id:
+        raise HTTPException(status_code=400, detail="tableId 不能为空")
+
+    feishu, jst = _clients(settings)
+    request_id = str(uuid.uuid4())
+
+    if _debouncer is None or not _debouncer.try_begin(table_id):
+        logger.info("防抖拦截（处理中） table_id=%s request_id=%s", table_id, request_id)
+        debounced = BatchPushResponse(
+            ok=False,
+            request_id=request_id,
+            debounced=True,
+            message="上一请求正在处理中，请等待完成后再试",
+        )
+        log_request_failure(request, debounced.model_dump(), trace_file="batch-push")
+        return debounced
+
+
+【请填写：软件全称】 【请填写：版本号】    第 6 页
+------------------------------------------------------------------------
+
+    try:
+        try:
+            result: BatchPushResult = run_batch_push(
+                table_id=table_id,
+                feishu=feishu,
+                jst=jst,
+                settings=settings,
+                request_id=request_id,
+            )
+        except Exception as e:
+            logger.exception("批量推送异常 table_id=%s request_id=%s", table_id, request_id)
+            raise HTTPException(
+                status_code=502,
+                detail={"request_id": request_id, "error": str(e)},
+            ) from e
+
+        response = BatchPushResponse(
+            ok=len(result.errors) == 0 and result.upload_failed == 0,
+            request_id=result.request_id,
+            message=result.message,
+            detail={
+                "build": "batch-push-v2",
+                "table_id": result.table_id,
+                "total_rows": result.total_rows,
+                "dedup_rows": result.dedup_rows,
+                "upload_attempted": result.upload_attempted,
+                "upload_success": result.upload_success,
+                "upload_failed": result.upload_failed,
+                "logistic_attempted": result.logistic_attempted,
+                "logistic_updated": result.logistic_updated,
+                "errors": result.errors,
+                "upload_results": result.upload_results,
+                "steps": result.steps,
+            },
+        )
+        log_request_failure(request, response.model_dump(), trace_file="batch-push")
+        return response
+    finally:
+        if _debouncer is not None:
+            _debouncer.end(table_id)
+
+
+@app.post("/api/v1/push-jushuitan", response_model=SinglePushResponse)
+def push_jushuitan(
+    request: Request,
+    recordId: Annotated[str | None, Query(description="飞书 record_id（query 传参）")] = None,
+    record_id_query: Annotated[
+        str | None, Query(alias="record_id", description="record_id 别名")
+    ] = None,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 7 页
+------------------------------------------------------------------------
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> SinglePushResponse:
+    """
+    单行推送聚水潭：飞书按钮/工作流触发。
+    recordId 可通过：JSON body、query 参数、form 表单传递。
+    """
+    record_id = resolve_record_id(
+        request,
+        query_record_id=recordId,
+        query_record_id_snake=record_id_query,
+    )
+    if not record_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "recordId 不能为空",
+                "hint": '请传 JSON：{"recordId":"recXXX"}，或 URL：?recordId=recXXX',
+            },
+        )
+
+    feishu, jst = _clients(settings)
+    push_state = PushStateStore(settings.push_state_file)
+    request_id = str(uuid.uuid4())
+    debounce_key = f"single:{record_id}"
+
+    if _debouncer is None or not _debouncer.try_begin(debounce_key):
+        logger.info("防抖拦截（处理中） record_id=%s request_id=%s", record_id, request_id)
+        debounced = SinglePushResponse(
+            ok=False,
+            request_id=request_id,
+            debounced=True,
+            message="该订单正在处理中，请稍后再试",
+        )
+        log_request_failure(request, debounced.model_dump(), trace_file="single-push")
+        return debounced
+
+    try:
+        try:
+            result: SinglePushResult = run_single_push(
+                record_id=record_id,
+                feishu=feishu,
+                jst=jst,
+                settings=settings,
+                push_state=push_state,
+                request_id=request_id,
+            )
+        except Exception as e:
+            logger.exception("单行推送异常 record_id=%s request_id=%s", record_id, request_id)
+            err = str(e)
+
+
+【请填写：软件全称】 【请填写：版本号】    第 8 页
+------------------------------------------------------------------------
+            log_request_failure(
+                request,
+                {
+                    "ok": False,
+                    "request_id": request_id,
+                    "message": err,
+                    "detail": {
+                        "build": "single-push-v1",
+                        "record_id": record_id,
+                        "error": err,
+                        "upstream": "feishu/jushuitan",
+                    },
+                },
+                trace_file="single-push",
+            )
+            raise HTTPException(
+                status_code=502,
+                detail={"request_id": request_id, "error": err},
+            ) from e
+
+        response = SinglePushResponse(
+            ok=result.ok,
+            request_id=result.request_id,
+            message=result.message,
+            detail={
+                "build": "single-push-v1",
+                "record_id": result.record_id,
+                "so_id": result.so_id,
+                "skipped_jst": result.skipped_jst,
+                "jst_response": result.jst_response,
+                "errors": result.errors,
+                "steps": result.steps,
+            },
+        )
+        log_request_failure(request, response.model_dump(), trace_file="single-push")
+        return response
+    finally:
+        if _debouncer is not None:
+            _debouncer.end(debounce_key)
+
+
+@app.post("/api/v1/oem/push", response_model=SinglePushResponse)
+def push_oem(
+    request: Request,
+    recordId: Annotated[str | None, Query(description="飞书 record_id")] = None,
+    record_id_query: Annotated[str | None, Query(alias="record_id")] = None,
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> SinglePushResponse:
+    """OEM 快递发货单行推送。一行即一单，无子表。"""
+
+
+【请填写：软件全称】 【请填写：版本号】    第 9 页
+------------------------------------------------------------------------
+    record_id = resolve_record_id(
+        request,
+        query_record_id=recordId,
+        query_record_id_snake=record_id_query,
+    )
+    if not record_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "recordId 不能为空",
+                "hint": '请传 JSON：{"recordId":"recXXX"}，或 URL：?recordId=recXXX',
+            },
+        )
+
+    feishu, jst = _clients(settings)
+    push_state = PushStateStore(settings.push_state_file)
+    request_id = str(uuid.uuid4())
+    debounce_key = f"oem:{record_id}"
+    if _debouncer is None or not _debouncer.try_begin(debounce_key):
+        debounced = SinglePushResponse(
+            ok=False,
+            request_id=request_id,
+            debounced=True,
+            message="该订单正在处理中，请稍后再试",
+        )
+        log_request_failure(request, debounced.model_dump(), trace_file="oem-push")
+        return debounced
+
+    try:
+        try:
+            result = run_oem_push(
+                record_id=record_id,
+                feishu=feishu,
+                jst=jst,
+                settings=settings,
+                push_state=push_state,
+                request_id=request_id,
+            )
+        except Exception as e:
+            logger.exception("OEM 推送异常 record_id=%s request_id=%s", record_id, request_id)
+            raise HTTPException(
+                status_code=502,
+                detail={"request_id": request_id, "error": str(e)},
+            ) from e
+        response = SinglePushResponse(
+            ok=result.ok,
+            request_id=result.request_id,
+            message=result.message,
+            detail={
+                "build": "oem-push-v1",
+
+
+【请填写：软件全称】 【请填写：版本号】    第 10 页
+------------------------------------------------------------------------
+                "record_id": result.record_id,
+                "so_id": result.so_id,
+                "table_id": settings.feishu_table_oem,
+                "skipped_jst": result.skipped_jst,
+                "jst_response": result.jst_response,
+                "errors": result.errors,
+            },
+        )
+        log_request_failure(request, response.model_dump(), trace_file="oem-push")
+        return response
+    finally:
+        if _debouncer is not None:
+            _debouncer.end(debounce_key)
+
+
+class InventoryRefreshResponse(BaseModel):
+    ok: bool
+    request_id: str
+    message: str
+    detail: dict[str, Any] | None = None
+
+
+@app.post("/api/v1/inventory/refresh", response_model=InventoryRefreshResponse)
+def inventory_refresh(
+    request: Request,
+    recordId: Annotated[str | None, Query(description="飞书 record_id")] = None,
+    record_id_query: Annotated[str | None, Query(alias="record_id")] = None,
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> InventoryRefreshResponse:
+    """单行查询聚水潭库存并回写「实时库存数量」。飞书按钮工作流调用。"""
+    record_id = resolve_record_id(
+        request,
+        query_record_id=recordId,
+        query_record_id_snake=record_id_query,
+    )
+    if not record_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "recordId 不能为空",
+                "hint": '请传 JSON：{"recordId":"recXXX"}，或 URL：?recordId=recXXX',
+            },
+        )
+    feishu, jst = _clients(settings)
+    request_id = str(uuid.uuid4())
+    try:
+        result = run_single_inventory_sync(
+            record_id=record_id,
+            feishu=feishu,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 11 页
+------------------------------------------------------------------------
+            jst=jst,
+            settings=settings,
+            request_id=request_id,
+        )
+    except Exception as e:
+        logger.exception("单条库存更新失败 record_id=%s", record_id)
+        raise HTTPException(
+            status_code=502,
+            detail={"request_id": request_id, "error": str(e)},
+        ) from e
+    response = InventoryRefreshResponse(
+        ok=result.ok,
+        request_id=result.request_id,
+        message=result.message,
+        detail={
+            "table_id": result.table_id,
+            "record_id": result.record_id,
+            "sku_id": result.sku_id,
+            "qty": result.qty,
+            "errors": result.errors,
+        },
+    )
+    log_request_failure(request, response.model_dump(), trace_file="inventory-sync")
+    return response
+
+
+@app.post("/api/v1/inventory/sync", response_model=InventoryRefreshResponse)
+def inventory_sync_all(
+    request: Request,
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> InventoryRefreshResponse:
+    """手动全表同步库存（与每日 06:00 任务相同）。"""
+    feishu, jst = _clients(settings)
+    try:
+        result = run_inventory_sync(feishu=feishu, jst=jst, settings=settings)
+    except Exception as e:
+        logger.exception("全量库存同步失败")
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    response = InventoryRefreshResponse(
+        ok=result.ok and not result.errors,
+        request_id=result.request_id,
+        message=result.message,
+        detail={
+            "table_id": result.table_id,
+            "rows_scanned": result.rows_scanned,
+            "sku_queried": result.sku_queried,
+            "rows_updated": result.rows_updated,
+            "sku_missing": result.sku_missing,
+            "errors": result.errors,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 12 页
+------------------------------------------------------------------------
+        },
+    )
+    log_request_failure(request, response.model_dump(), trace_file="inventory-sync")
+    return response
+
+
+def _run_order_sync_background(
+    *,
+    request_id: str,
+    settings: Settings,
+    table_id: str,
+    year: int | None,
+) -> None:
+    """后台执行订单统计，避免 nginx/网关因长时间无响应而 50x/超时。"""
+    global _order_sync_running, _order_sync_request_id
+    feishu, jst = _clients(settings)
+    index = OrderLineIndexStore(settings.order_line_index_file)
+    try:
+        if year is not None:
+            # 按月串行：全年一次拉取极易超时且难观察进度
+            month_chunks = [[m] for m in months_in_year(year)]
+            logger.info(
+                "后台订单统计开始 request_id=%s year=%s months=%s",
+                request_id,
+                year,
+                len(month_chunks),
+            )
+        else:
+            month_chunks = [previous_three_months()]
+            logger.info(
+                "后台订单统计开始 request_id=%s months=%s",
+                request_id,
+                [m[0] for m in month_chunks[0]],
+            )
+
+        all_errors: list[str] = []
+        total_created = 0
+        total_deleted = 0
+        total_orders = 0
+        total_built = 0
+        target_months: list[str] = []
+
+        for chunk in month_chunks:
+            labels = [m[0] for m in chunk]
+            target_months.extend(labels)
+            result = run_order_sync(
+                feishu=feishu,
+                jst=jst,
+                settings=settings,
+                index_store=index,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 13 页
+------------------------------------------------------------------------
+                target_months=chunk,
+                table_id=table_id,
+                request_id=request_id,
+            )
+            total_created += result.rows_created
+            total_deleted += result.rows_deleted
+            total_orders += result.orders_fetched
+            total_built += result.rows_built
+            if result.errors:
+                all_errors.extend(result.errors)
+            logger.info(
+                "后台订单统计分片完成 request_id=%s months=%s created=%s deleted=%s errors=%s",
+                request_id,
+                labels,
+                result.rows_created,
+                result.rows_deleted,
+                result.errors,
+            )
+
+        message = (
+            f"后台统计完成：月份 {','.join(target_months)}，"
+            f"查询订单 {total_orders}，聚合 {total_built} 行，"
+            f"删除 {total_deleted}，写入 {total_created}"
+        )
+        if all_errors:
+            message = f"{message}；部分失败: {'; '.join(all_errors[:5])}"
+            log_failure(
+                request_url="api://orders/sync/background",
+                request_method="JOB",
+                response={
+                    "request_id": request_id,
+                    "table_id": table_id,
+                    "target_months": target_months,
+                    "message": message,
+                    "errors": all_errors,
+                    "rows_created": total_created,
+                    "rows_deleted": total_deleted,
+                },
+            )
+        logger.info("后台订单统计结束 request_id=%s %s", request_id, message)
+    except Exception as e:
+        logger.exception("后台订单统计异常 request_id=%s", request_id)
+        log_failure(
+            request_url="api://orders/sync/background",
+            request_method="JOB",
+            response={"request_id": request_id, "error": str(e)},
+        )
+    finally:
+        with _order_sync_lock:
+            _order_sync_running = False
+
+
+【请填写：软件全称】 【请填写：版本号】    第 14 页
+------------------------------------------------------------------------
+            _order_sync_request_id = None
+
+
+@app.post("/api/v1/orders/sync", response_model=OrderSyncResponse)
+def manual_order_sync(
+    request: Request,
+    body: OrderSyncRequest | None = None,
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> OrderSyncResponse:
+    """
+    手动同步聚水潭已发货订单月度统计到飞书（后台异步执行）。
+    - 不传参数：统计上三个自然月（与每月 6 日定时任务相同）
+    - 传 year：按月串行统计该年 1～12 月
+    接口立即返回，避免 nginx 超时；进度与结果见服务日志。
+    """
+    global _order_sync_running, _order_sync_request_id
+    payload = body if body is not None else OrderSyncRequest.model_validate({})
+    table_id = (payload.tableId or settings.feishu_table_dianshang).strip()
+    request_id = str(uuid.uuid4())
+
+    with _order_sync_lock:
+        if _order_sync_running:
+            response = OrderSyncResponse(
+                ok=False,
+                request_id=_order_sync_request_id or request_id,
+                message="已有订单统计任务进行中，请稍后再试",
+                detail={"status": "busy", "running_request_id": _order_sync_request_id},
+            )
+            log_request_failure(request, response.model_dump(), trace_file="order-sync")
+            return response
+        _order_sync_running = True
+        _order_sync_request_id = request_id
+
+    target_months = (
+        [m[0] for m in months_in_year(payload.year)]
+        if payload.year is not None
+        else [m[0] for m in previous_three_months()]
+    )
+
+    thread = threading.Thread(
+        target=_run_order_sync_background,
+        kwargs={
+            "request_id": request_id,
+            "settings": settings,
+            "table_id": table_id,
+            "year": payload.year,
+        },
+        name=f"order-sync-{request_id[:8]}",
+        daemon=True,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 15 页
+------------------------------------------------------------------------
+    )
+    thread.start()
+
+    response = OrderSyncResponse(
+        ok=True,
+        request_id=request_id,
+        message="订单统计已在后台开始执行，请通过服务日志查看进度与结果",
+        detail={
+            "status": "started",
+            "table_id": table_id,
+            "target_months": target_months,
+            "year": payload.year,
+            "async": True,
+        },
+    )
+    log_request_failure(request, response.model_dump(), trace_file="order-sync")
+    return response
+
+# ----- app/scheduler.py -----
+from __future__ import annotations
+
+import logging
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from app.config import Settings, get_settings
+from app.failure_log import log_failure
+from app.feishu.client import FeishuClient
+from app.jushuitan.client import JushuitanClient
+from app.order_line_index import OrderLineIndexStore
+from app.services.inventory_sync import run_inventory_sync
+from app.fields import COL_OEM_APPLY_NO, COL_OEM_PUSH_STATUS, COL_OEM_TRACKING_NO
+from app.services.logistics_sync import run_logistics_sync
+from app.services.order_sync import run_monthly_order_sync
+
+logger = logging.getLogger(__name__)
+
+_scheduler: BackgroundScheduler | None = None
+
+
+def _build_clients(settings: Settings) -> tuple[FeishuClient, JushuitanClient]:
+    feishu = FeishuClient(
+        settings.feishu_app_id,
+        settings.feishu_app_secret,
+        settings.feishu_app_token,
+    )
+    jst = JushuitanClient(
+        settings.jst_app_key,
+        settings.jst_app_secret,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 16 页
+------------------------------------------------------------------------
+        settings.jst_token_file,
+    )
+    return feishu, jst
+
+
+def _monthly_order_sync_job() -> None:
+    settings = get_settings()
+    feishu, jst = _build_clients(settings)
+    index = OrderLineIndexStore(settings.order_line_index_file)
+    try:
+        result = run_monthly_order_sync(
+            feishu=feishu,
+            jst=jst,
+            settings=settings,
+            index_store=index,
+        )
+        if result.errors:
+            log_failure(
+                request_url="scheduler://monthly_order_sync",
+                request_method="JOB",
+                response={
+                    "message": result.message,
+                    "request_id": result.request_id,
+                    "table_id": result.table_id,
+                    "target_months": result.target_months,
+                    "modified_begin": result.modified_begin,
+                    "modified_end": result.modified_end,
+                    "errors": result.errors,
+                },
+            )
+    except Exception as e:
+        logger.exception("每月订单统计任务执行失败")
+        log_failure(
+            request_url="scheduler://monthly_order_sync",
+            request_method="JOB",
+            response={"error": str(e)},
+        )
+
+
+def _inventory_sync_job() -> None:
+    settings = get_settings()
+    feishu, jst = _build_clients(settings)
+    try:
+        result = run_inventory_sync(feishu=feishu, jst=jst, settings=settings)
+        if result.errors or not result.ok:
+            log_failure(
+                request_url="scheduler://inventory_sync",
+                request_method="JOB",
+                response={
+                    "message": result.message,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 17 页
+------------------------------------------------------------------------
+                    "request_id": result.request_id,
+                    "table_id": result.table_id,
+                    "errors": result.errors,
+                },
+            )
+    except Exception as e:
+        logger.exception("每日库存同步任务执行失败")
+        log_failure(
+            request_url="scheduler://inventory_sync",
+            request_method="JOB",
+            response={"error": str(e)},
+        )
+
+
+def _logistics_job() -> None:
+    settings = get_settings()
+    feishu, jst = _build_clients(settings)
+    try:
+        result = run_logistics_sync(feishu=feishu, jst=jst, settings=settings)
+        if result.errors:
+            log_failure(
+                request_url="scheduler://logistics_sync",
+                request_method="JOB",
+                response={
+                    "message": result.message,
+                    "request_id": result.request_id,
+                    "table_id": result.table_id,
+                    "errors": result.errors,
+                },
+            )
+    except Exception as e:
+        logger.exception("定时物流同步任务执行失败")
+        log_failure(
+            request_url="scheduler://logistics_sync",
+            request_method="JOB",
+            response={"error": str(e)},
+        )
+
+
+def _oem_logistics_job() -> None:
+    settings = get_settings()
+    feishu, jst = _build_clients(settings)
+    try:
+        result = run_logistics_sync(
+            feishu=feishu,
+            jst=jst,
+            settings=settings,
+            table_id=settings.feishu_table_oem,
+            status_field=COL_OEM_PUSH_STATUS,
+            tracking_field=COL_OEM_TRACKING_NO,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 18 页
+------------------------------------------------------------------------
+            order_field=COL_OEM_APPLY_NO,
+        )
+        if result.errors:
+            log_failure(
+                request_url="scheduler://oem_logistics_sync",
+                request_method="JOB",
+                response={
+                    "message": result.message,
+                    "request_id": result.request_id,
+                    "table_id": result.table_id,
+                    "errors": result.errors,
+                },
+            )
+    except Exception as e:
+        logger.exception("OEM 快递单号回写失败")
+        log_failure(
+            request_url="scheduler://oem_logistics_sync",
+            request_method="JOB",
+            response={"error": str(e)},
+        )
+
+
+def start_scheduler() -> BackgroundScheduler:
+    global _scheduler
+    if _scheduler is not None:
+        return _scheduler
+    scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+    scheduler.add_job(
+        _monthly_order_sync_job,
+        CronTrigger(day=6, hour=2, minute=0),
+        id="monthly_order_sync",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _logistics_job,
+        CronTrigger(hour=0, minute=0),
+        id="logistics_sync",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _oem_logistics_job,
+        CronTrigger(hour=1, minute=0),
+        id="oem_logistics_sync",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _inventory_sync_job,
+        CronTrigger(hour=6, minute=0),
+        id="inventory_sync",
+        replace_existing=True,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 19 页
+------------------------------------------------------------------------
+    )
+    scheduler.start()
+    _scheduler = scheduler
+    logger.info(
+        "已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 文创物流回写；"
+        "每日 01:00 OEM 快递单号回写；每日 06:00 库存回写"
+    )
+    return scheduler
+
+
+def shutdown_scheduler() -> None:
+    global _scheduler
+    if _scheduler is not None:
+        _scheduler.shutdown(wait=False)
+        _scheduler = None
+
+# ----- app/fields.py -----
+from __future__ import annotations
+
+import ast
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+# 文创营收登记（推送源表）列名 — 旧批量推送 schema
+COL_ORDER_NO = "订单编号"
+COL_SYNC_STATUS = "同步状态"
+COL_SYNC_TIME = "同步时间"
+COL_FAIL_REASON = "失败原因"
+COL_TRACKING_NO = "快递单号"
+COL_CHANNEL = "渠道编码"
+COL_ORDER_DATE = "下单日期"
+COL_ADDRESS = "收货地址"
+COL_TOTAL_AMOUNT = "合计金额"
+COL_FREIGHT = "快递费"
+COL_BARCODE = "69码"
+COL_RETAIL_PRICE = "零售价"
+COL_DISCOUNT_PRICE = "折扣价"
+COL_QTY = "数量"
+COL_PRODUCT_NAME = "商品名称"
+COL_REMARK = "备注"
+
+# 文创营收登记 — 单行推送 schema（父表）
+COL_APPLY_NO = "申请编号"
+COL_APPLY_DATE = "申请日期"
+COL_INVOICE_AMOUNT = "开票金额"
+COL_EXPRESS_ADDRESS = "快递地址"
+COL_LINKED_PRODUCTS = "关联文创营收"
+COL_SYNC_REASON = "同步原因"
+
+
+【请填写：软件全称】 【请填写：版本号】    第 20 页
+------------------------------------------------------------------------
+
+# 关联子表（品的数据）列名
+COL_SUB_ORDER_NO = "订单编号"
+
+# 电商营收登记（月度聚合统计目标表）列名
+# 序号 / 应收金额 由飞书自动回填，同步不写
+COL_DS_ORDER_DATE = "下单时间"  # 格式：xxxx年xx月，取订单 modified 年月
+COL_DS_SHOP_SITE = "电商平台"
+COL_DS_SKU_ID = "69码"
+COL_DS_STYLE_CODE = "款式编码"  # items.i_id
+COL_DS_QTY = "销量"
+COL_DS_AMOUNT = "实收金额"
+COL_DS_ITEM_NAME = "商品名称"  # 飞书自动处理，同步不写
+COL_DS_ONLINE_PRODUCT_NAME = "上线商品名称"  # items.name（飞书表头为「上线」非「线上」）
+COL_DS_SO_ID = "线上订单号"  # so_id
+COL_DS_TRACKING_NO = "快递单号"  # l_id
+COL_DS_PAY_DATE = "付款日期"  # pay_date
+
+# OEM 快递发货（一行一单，无子表）
+COL_OEM_APPLY_NO = "申请编码"
+COL_OEM_ORDER_DATE = "下单时间"
+COL_OEM_ADDRESS = "快递地址"
+COL_OEM_PUSH_STATUS = "推送状态"
+COL_OEM_SYNC_TIME = "同步时间"
+COL_OEM_FAIL_REASON = "失败原因"
+COL_OEM_TRACKING_NO = "快递单号"
+COL_OEM_BARCODE = "商品名称"  # 单元格内容是 69 码
+COL_OEM_SHOP_ID = "店铺编码"
+COL_OEM_REMARK = "备注"
+
+# 兼容旧列名常量（历史代码/文档引用）
+COL_DS_SHOP_NAME = "店铺名称"
+COL_DS_STATUS = "状态"
+COL_DS_LOGISTICS_COMPANY = "快递公司"
+COL_DS_RECEIVER_NAME = "收货人"
+COL_DS_OUTER_PAY_ID = "支付单号"
+COL_DS_PAYMENT = "付款方式"
+COL_DS_PRICE = "商品单价"
+COL_DS_STANDARD_NAME = "标准品名"
+
+# 库存表：优先 69 码，否则商品名称；只回写「实时库存数量」
+COL_INV_SKU = "69码"
+COL_INV_NAME = "商品名称"
+COL_INV_QTY = "实时库存数量"
+
+# 已废弃：旧月度汇总列名（保留常量避免误引用）
+COL_SALE_MONTH = "销售日期"
+COL_ECOMMERCE_PLATFORM = "电商平台"
+COL_SALE_QTY = "销量"
+COL_SALE_AMOUNT = "金额"
+
+
+【请填写：软件全称】 【请填写：版本号】    第 21 页
+------------------------------------------------------------------------
+
+
+def _regex_extract_rich_text(text: str) -> list[str]:
+    """从无法 literal_eval 的富文本字符串里提取 text 字段值。"""
+    return re.findall(r"""['"]text['"]\s*:\s*['"]((?:\\.|[^'\\"])*)['"]""", text)
+
+
+def _parse_rich_text_literal(text: str) -> Any | None:
+    """解析被序列化成字符串的飞书富文本字段，如 \"[{'text': '...', 'type': 'text'}]\"。 """
+    s = text.strip()
+    if not s.startswith("["):
+        return None
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        pass
+    try:
+        return ast.literal_eval(s)
+    except (ValueError, SyntaxError):
+        return None
+
+
+def _rich_text_segments(value: Any) -> list[str]:
+    """从飞书富文本/文本字段提取纯文本片段。"""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            parts.extend(_rich_text_segments(item))
+        return parts
+    if isinstance(value, dict):
+        text = value.get("text")
+        if text is None:
+            text = value.get("name") or value.get("value")
+        if text is None:
+            return []
+        if isinstance(text, (list, dict)):
+            return _rich_text_segments(text)
+        s = str(text).strip()
+        return [s] if s else []
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return []
+        parsed = _parse_rich_text_literal(s)
+        if parsed is not None:
+            return _rich_text_segments(parsed)
+        regex_parts = _regex_extract_rich_text(s)
+        if regex_parts:
+
+
+【请填写：软件全称】 【请填写：版本号】    第 22 页
+------------------------------------------------------------------------
+            return regex_parts
+        return [s]
+    if isinstance(value, (int, float)):
+        return [str(value)]
+    return [str(value).strip()]
+
+
+def field_text(value: Any) -> str:
+    return "".join(_rich_text_segments(value)).strip()
+
+
+def field_number(value: Any) -> float:
+    text = field_text(value).replace(",", "")
+    if not text:
+        return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def field_int(value: Any) -> int:
+    return int(round(field_number(value)))
+
+
+def field_money(value: Any, *, decimals: int = 2) -> float:
+    n = field_number(value)
+    return round(n, decimals)
+
+
+def field_datetime_ms(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = field_text(value)
+    if not text:
+        return None
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d",
+    ):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        except ValueError:
+            continue
+    return None
+
+
+【请填写：软件全称】 【请填写：版本号】    第 23 页
+------------------------------------------------------------------------
+
+
+def format_order_date(value: Any) -> str:
+    ms = field_datetime_ms(value)
+    if ms:
+        return datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    text = field_text(value)
+    return text or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def row_so_id(fields: dict[str, Any]) -> str:
+    """父表订单号：优先申请编号，兼容旧字段订单编号。"""
+    return field_text(fields.get(COL_APPLY_NO)) or field_text(fields.get(COL_ORDER_NO))
+
+
+def row_apply_date(fields: dict[str, Any]) -> Any:
+    """申请日期，兼容旧列名「申请时间」。"""
+    for key in (COL_APPLY_DATE, "申请时间"):
+        if key in fields and field_text(fields.get(key)):
+            return fields.get(key)
+    return None
+
+
+def extract_link_record_ids(value: Any) -> list[str]:
+    """从飞书关联字段解析 link_record_ids。
+
+    飞书 GET record 常见格式：
+    - 字符串列表：["recXXX", "recYYY"]
+    - 对象含 record_ids：{"record_ids": ["recXXX"], "table_id": "..."}
+    - 上述对象的列表：[{"record_ids": [...], "type": "text", ...}]
+    """
+    if value is None:
+        return []
+
+    def _ids_from_dict(obj: dict[str, Any]) -> list[str]:
+        for key in ("link_record_ids", "record_ids", "recordIds"):
+            link_ids = obj.get(key)
+            if isinstance(link_ids, list):
+                return [str(x) for x in link_ids if x]
+        rid = obj.get("record_id") or obj.get("id")
+        return [str(rid)] if rid else []
+
+    if isinstance(value, dict):
+        return _ids_from_dict(value)
+
+    if isinstance(value, list):
+        result: list[str] = []
+        for item in value:
+            if isinstance(item, str) and item:
+                result.append(item)
+
+
+【请填写：软件全称】 【请填写：版本号】    第 24 页
+------------------------------------------------------------------------
+            elif isinstance(item, dict):
+                result.extend(_ids_from_dict(item))
+        return result
+
+    return []
+
+
+def parse_express_address(value: Any) -> tuple[str, str, str]:
+    """
+    解析「快递地址」：地址 联系人 手机号（空格分隔恰好 3 段）。
+    多个连续空格归一为单个空格；地址本身不能含空格，否则联系人/电话会错位。
+    """
+    text = re.sub(r"\s+", " ", field_text(value)).strip()
+    if not text:
+        return "", "", ""
+    parts = text.split(" ")
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return "", "", ""
+
+
+ADDRESS_FORMAT_ERROR = "收货地址格式不正确，正确格式为: 收货地址 联系人 手机号/电话"
+
+
+def validate_address_format(value: Any) -> str | None:
+    """
+    校验收货/快递地址必须为「地址 联系人 手机号/电话」。
+    去首尾空格、合并中间连续空格后，按空格切割必须恰好 3 段
+   （地址中间不能再有空格，否则联系人、手机号会错位）。
+    不符合时返回错误文案；符合返回 None。
+    """
+    text = re.sub(r"\s+", " ", field_text(value)).strip()
+    if not text:
+        return ADDRESS_FORMAT_ERROR
+    parts = text.split(" ")
+    if len(parts) != 3:
+        return ADDRESS_FORMAT_ERROR
+    address, name, phone = parts[0], parts[1], parts[2]
+    if not address or not name or not phone:
+        return ADDRESS_FORMAT_ERROR
+    digits = re.sub(r"\D", "", phone)
+    if len(digits) < 7:
+        return ADDRESS_FORMAT_ERROR
+    return None
+
+
+def parse_address(value: Any) -> tuple[str, str, str]:
+    """
+    解析飞书「收货地址」单元格。
+    支持：
+
+
+【请填写：软件全称】 【请填写：版本号】    第 25 页
+------------------------------------------------------------------------
+    1) 收货地址：… 收货人：… 手机号：… [备注：…]（多空格归一后按标签切分）
+    2) 空格分隔恰好 3 段：地址 联系人 电话（地址中间不能含空格）
+    """
+    text = re.sub(r"\s+", " ", field_text(value)).strip()
+    if not text:
+        return "", "", ""
+
+    label_re = re.compile(r"(收货地址|收货人|手机号|手机|备注)[:：]?\s*")
+    matches = list(label_re.finditer(text))
+    if matches:
+        fields: dict[str, str] = {}
+        for i, m in enumerate(matches):
+            label = m.group(1)
+            start = m.end()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+            val = text[start:end].strip()
+            if label == "收货地址":
+                fields["address"] = val
+            elif label == "收货人":
+                fields["name"] = val
+            elif label in ("手机号", "手机"):
+                fields["phone"] = val
+        address = fields.get("address", "")
+        name = fields.get("name", "")
+        phone = fields.get("phone", "")
+        if not phone:
+            phone = _extract_mobile(name) or _extract_mobile(text)
+        if name and phone and phone in name:
+            name = name.replace(phone, "").strip()
+        return address, name, phone
+
+    parts = text.split(" ")
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return "", "", ""
+
+
+def _extract_mobile(text: str) -> str:
+    m = re.search(r"1\d{10}", text or "")
+    return m.group(0) if m else ""
+
+
+def now_sync_time_ms() -> int:
+    return int(datetime.now().timestamp() * 1000)
+
+
+def now_sync_time_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+
+
+【请填写：软件全称】 【请填写：版本号】    第 26 页
+------------------------------------------------------------------------
+def resolve_sync_time_use_ms(
+    existing: Any,
+    *,
+    settings_use_ms: bool,
+    field_is_datetime: bool | None = None,
+) -> bool:
+    """决定写入飞书「同步时间」时用毫秒还是文本；优先按行内已有值类型对齐。"""
+    if isinstance(existing, (int, float)) and existing:
+        return True
+    text = field_text(existing)
+    if text and not text.replace(".", "", 1).isdigit():
+        return False
+    if settings_use_ms:
+        return True
+    if field_is_datetime:
+        return True
+    return False
+
+
+def feishu_sync_time_value(existing: Any, *, use_ms: bool) -> int | str:
+    """
+    写入飞书「同步时间」列。
+    - 日期字段(use_ms=True)：Unix 毫秒时间戳
+    - 文本字段(use_ms=False)：YYYY-MM-DD HH:mm:ss 字符串
+    若该行已有值，按已有值的类型自动对齐。
+    """
+    if isinstance(existing, (int, float)) and existing:
+        return now_sync_time_ms()
+    text = field_text(existing)
+    if text and not text.replace(".", "", 1).isdigit():
+        return now_sync_time_str()
+    return now_sync_time_ms() if use_ms else now_sync_time_str()
+
+
+def extract_ecommerce_platform(
+    order: dict[str, Any],
+    shop_name_map: dict[str, str] | None = None,
+) -> str:
+    """
+    从聚水潭订单解析电商平台名称。
+    订单查询接口部分场景不返回 shop_name，需回退 shop_site / order_from / shop_id 映射。
+    """
+    for key in ("shop_name", "shopName"):
+        name = field_text(order.get(key))
+        if name:
+            return name
+
+    for key in ("shop_site", "order_from"):
+        val = field_text(order.get(key))
+        if val:
+
+
+【请填写：软件全称】 【请填写：版本号】    第 27 页
+------------------------------------------------------------------------
+            return val
+
+    shop_id = field_text(order.get("shop_id"))
+    if shop_id and shop_name_map:
+        mapped = shop_name_map.get(shop_id)
+        if mapped:
+            return mapped
+
+    return shop_id
+
+# ----- app/debounce.py -----
+from __future__ import annotations
+
+import threading
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
+
+
+class Debouncer:
+    """
+    按 key 互斥：同一 tableId 须等上次请求处理完毕（完全响应）后才可再次进入。
+    """
+
+    def __init__(self, cooldown_seconds: int = 0) -> None:
+        # cooldown_seconds 保留兼容配置，当前仅使用处理中互斥
+        self._cooldown = cooldown_seconds
+        self._active: set[str] = set()
+        self._lock = threading.Lock()
+
+    def try_begin(self, key: str) -> bool:
+        """尝试开始处理；若该 key 仍在处理中则返回 False。"""
+        with self._lock:
+            if key in self._active:
+                return False
+            self._active.add(key)
+            return True
+
+    def end(self, key: str) -> None:
+        """请求处理结束（成功或失败）后释放。"""
+        with self._lock:
+            self._active.discard(key)
+
+    def try_acquire(self, key: str) -> bool:
+        """兼容旧调用，等同 try_begin。"""
+        return self.try_begin(key)
+
+    def release(self, key: str) -> None:
+        """兼容旧调用，等同 end。"""
+        self.end(key)
+
+
+【请填写：软件全称】 【请填写：版本号】    第 28 页
+------------------------------------------------------------------------
+
+    def run(self, key: str, fn: Callable[[], T]) -> T | None:
+        if not self.try_begin(key):
+            return None
+        try:
+            return fn()
+        finally:
+            self.end(key)
+
+# ----- app/failure_log.py -----
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_lock = threading.Lock()
+_DEFAULT_LOG_DIR = "logs"
+_log_dir_override: Path | None = None
+
+
+def set_log_dir(path: str | Path) -> None:
+    """启动时设置日志目录（绝对路径），避免相对路径因工作目录不同写错位置。"""
+    global _log_dir_override
+    _log_dir_override = Path(path)
+
+
+def _resolve_log_dir() -> Path:
+    if _log_dir_override is not None:
+        return _log_dir_override
+    try:
+        from app.config import get_settings
+
+        return Path(get_settings().log_dir)
+    except Exception:
+        return Path(_DEFAULT_LOG_DIR)
+
+
+def _write_json_line(log_file: Path, entry: dict[str, Any]) -> None:
+    line = json.dumps(entry, ensure_ascii=False, default=str)
+    log_dir = _resolve_log_dir()
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        with log_file.open("a", encoding="utf-8") as f:
+
+
+【请填写：软件全称】 【请填写：版本号】    第 29 页
+------------------------------------------------------------------------
+            f.write(line + "\n")
+
+
+def _sanitize_log_body(body: Any) -> Any:
+    if not isinstance(body, dict):
+        return body
+    safe = dict(body)
+    for key in ("sign", "access_token", "app_secret", "refresh_token", "app_key"):
+        if key in safe:
+            safe[key] = "***"
+    return safe
+
+
+def build_error_log_entry(
+    *,
+    request_url: str,
+    request_method: str,
+    response: Any,
+    query: dict[str, Any] | None = None,
+    body: Any = None,
+    request_time: str | None = None,
+) -> dict[str, Any]:
+    """错误日志结构：请求时间、请求url、请求方法、请求参数、响应结果。"""
+    return {
+        "请求时间": request_time or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "请求url": request_url,
+        "请求方法": request_method,
+        "请求参数": {
+            "query": dict(query or {}),
+            "body": _sanitize_log_body(body) if body is not None else {},
+        },
+        "响应结果": response,
+    }
+
+
+def _log_dir_permission_hint(log_dir: Path, error: OSError) -> None:
+    try:
+        st = os.stat(log_dir)
+        owner_uid, owner_gid = st.st_uid, st.st_gid
+    except OSError:
+        owner_uid, owner_gid = None, None
+    logger.error(
+        "日志目录不可写 path=%s owner_uid=%s owner_gid=%s current_uid=%s error=%s；"
+        "请执行: sudo chown -R duijie:duijie %s && sudo chmod 775 %s",
+        log_dir,
+        owner_uid,
+        owner_gid,
+        os.getuid(),
+        error,
+        log_dir,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 30 页
+------------------------------------------------------------------------
+        log_dir,
+    )
+
+
+def verify_log_dir_writable() -> None:
+    """启动时探测日志目录是否可写，不可写时输出到 journalctl。"""
+    log_dir = _resolve_log_dir()
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        probe = log_dir / ".write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as e:
+        _log_dir_permission_hint(log_dir, e)
+
+
+def log_api_error(
+    entry: dict[str, Any],
+    *,
+    trace_file: str | None = None,
+) -> None:
+    """写入 logs/YYYY-MM-DD.log；可选同时写入专用 trace 日志。"""
+    try:
+        daily = _resolve_log_dir() / f"{datetime.now():%Y-%m-%d}.log"
+        _write_json_line(daily, entry)
+        if trace_file:
+            trace = _resolve_log_dir() / f"{trace_file}-{datetime.now():%Y-%m-%d}.log"
+            _write_json_line(trace, entry)
+    except OSError as e:
+        log_dir = _resolve_log_dir()
+        _log_dir_permission_hint(log_dir, e)
+        logger.error("写入 API 错误日志失败（详情见上条权限提示） entry_keys=%s", list(entry))
+
+
+def log_failure(
+    *,
+    request_url: str,
+    request_method: str,
+    response: Any,
+    query: dict[str, Any] | None = None,
+    body: Any = None,
+    trace_file: str | None = None,
+) -> None:
+    """记录上游/定时任务等错误，结构与 API 错误日志一致。"""
+    log_api_error(
+        build_error_log_entry(
+            request_url=request_url,
+            request_method=request_method,
+            query=query,
+            body=body,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 31 页
+------------------------------------------------------------------------
+    item: dict[str, Any] = {
+        "sku_id": barcode,
+        "shop_sku_id": barcode,
+        "amount": field_money(0),
+        "base_price": field_money(0),
+        "price": field_money(0),
+        "qty": 1,
+        "name": barcode,
+        "outer_oi_id": apply_no,
+    }
+    if remark:
+        item["remark"] = remark
+    order: dict[str, Any] = {
+        "shop_id": shop_id,
+        "so_id": apply_no,
+        "order_date": order_date,
+        "shop_status": "WAIT_SELLER_SEND_GOODS",
+        "shop_buyer_id": str(shop_id),
+        "receiver_address": address,
+        "receiver_name": name,
+        "receiver_phone": phone,
+        "pay_amount": pay_amount,
+        "pay": {
+            "outer_pay_id": f"{apply_no}pay",
+            "pay_date": order_date,
+            "payment": "微信",
+            "seller_account": "seller_account",
+            "buyer_account": "buyer_account",
+            "amount": pay_amount,
+        },
+        "freight": 0.0,
+        "items": [item],
+    }
+    if remark:
+        order["remark"] = remark
+    return order
+
+
+def run_oem_push(
+    *,
+    record_id: str,
+    feishu: FeishuClient,
+    jst: JushuitanClient,
+    settings: Settings,
+    push_state: PushStateStore,
+    request_id: str | None = None,
+) -> SinglePushResult:
+    """OEM 快递发货：一行即一张订单，商品 69 码在「商品名称」列。"""
+    request_id = request_id or str(uuid.uuid4())
+    table_id = settings.feishu_table_oem.strip()
+
+
+【请填写：软件全称】 【请填写：版本号】    第 32 页
+------------------------------------------------------------------------
+    tracer = _SinglePushTracer(request_id, record_id)
+    result = SinglePushResult(request_id=request_id, record_id=record_id, so_id="", ok=False)
+    if not table_id:
+        result.message = "未配置 OEM 表 table_id"
+        result.errors.append(result.message)
+        return result
+
+    logger.info("开始 OEM 推送 request_id=%s record_id=%s", request_id, record_id)
+    record = feishu.get_record(table_id, record_id)
+    fields = record.get("fields") or {}
+    if not isinstance(fields, dict):
+        result.message = "记录缺少 fields"
+        result.errors.append(result.message)
+        return result
+
+    apply_no = field_text(fields.get(COL_OEM_APPLY_NO))
+    result.so_id = apply_no
+    state_key = _state_key(apply_no) if apply_no else ""
+
+    def _fail(msg: str, *, step: str) -> SinglePushResult:
+        update = _status_update(
+            record_id,
+            fields,
+            status=settings.sync_status_failed,
+            fail_reason=msg,
+            settings=settings,
+            feishu=feishu,
+            table_id=table_id,
+        )
+        try:
+            feishu.batch_update_records(table_id, [update])
+        except Exception as e:
+            result.errors.append(str(e))
+        result.message = msg
+        result.errors.append(msg)
+        tracer.record(step, False, error=msg)
+        result.steps = tracer.steps
+        return result
+
+    if not apply_no:
+        return _fail("申请编码为空，无法推送", step="validate")
+
+    if field_text(fields.get(COL_OEM_PUSH_STATUS)) == settings.sync_status_success:
+        result.ok = True
+        result.message = "该订单已同步成功，无需重复推送"
+        tracer.record("skip", True, reason="already_synced", so_id=apply_no)
+        result.steps = tracer.steps
+        return result
+
+    barcode = field_text(fields.get(COL_OEM_BARCODE))
+
+
+【请填写：软件全称】 【请填写：版本号】    第 33 页
+------------------------------------------------------------------------
+    if not barcode:
+        return _fail("商品名称为空，无法作为 69 码推送", step="validate")
+
+    shop_id = parse_shop_id(fields.get(COL_OEM_SHOP_ID))
+    if shop_id is None:
+        channel = field_text(fields.get(COL_OEM_SHOP_ID))
+        return _fail(f"店铺编码「{channel}」不是有效的聚水潭 shop_id（须为数字）", step="shop_id")
+
+    recv_err = _validate_receiver(fields.get(COL_OEM_ADDRESS))
+    if recv_err:
+        return _fail(recv_err, step="receiver_validate")
+
+    order = _build_order(apply_no=apply_no, fields=fields, shop_id=shop_id)
+    skip_jst = push_state.is_jst_success(state_key)
+    jst_summary: dict[str, Any] | None = None
+    if skip_jst:
+        result.skipped_jst = True
+        stored = push_state.get(state_key) or {}
+        jst_summary = {
+            "so_id": apply_no,
+            "issuccess": True,
+            "msg": field_text(stored.get("msg")) or "聚水潭已推送成功（本地记录），仅重试飞书回写",
+            "o_id": field_text(stored.get("o_id")),
+        }
+        tracer.record("jst_upload", True, skipped=True, so_id=apply_no)
+    else:
+        request_summary = {
+            "so_id": apply_no,
+            "order": _sanitize_jst_order(order),
+            "biz_json_sample": biz_json([order])[:800],
+        }
+        try:
+            responses = jst.upload_orders([order])
+        except Exception as e:
+            return _fail(str(e), step="jst_upload")
+        resp = responses[0] if responses else None
+        jst_summary = _summarize_jst_response(resp)
+        if not resp or resp.get("issuccess") is not True:
+            msg = jst_summary.get("msg") or "同步失败"
+            result.jst_response = jst_summary
+            tracer.record("jst_upload", False, request=request_summary, response=jst_summary)
+            failed = _fail(str(msg), step="jst_upload_result")
+            failed.jst_response = jst_summary
+            return failed
+        push_state.mark_jst_success(
+            state_key,
+            record_id=record_id,
+            o_id=field_text(jst_summary.get("o_id")),
+            msg=field_text(jst_summary.get("msg")),
+        )
+
+
+【请填写：软件全称】 【请填写：版本号】    第 34 页
+------------------------------------------------------------------------
+        tracer.record("jst_upload", True, request=request_summary, response=jst_summary)
+
+    result.jst_response = jst_summary
+    success_update = _status_update(
+        record_id,
+        fields,
+        status=settings.sync_status_success,
+        fail_reason="",
+        settings=settings,
+        feishu=feishu,
+        table_id=table_id,
+    )
+    try:
+        feishu.batch_update_records(table_id, [success_update])
+        push_state.mark_feishu_synced(state_key)
+    except Exception as e:
+        err = str(e)
+        result.message = f"聚水潭已推送成功，但飞书状态回写失败：{err}。请再次点击推送，将仅重试飞书回写。"
+        result.errors.append(err)
+        result.steps = tracer.steps
+        return result
+
+    result.ok = True
+    result.message = (
+        f"订单 {apply_no} 飞书状态已补写成功（聚水潭此前已推送）"
+        if result.skipped_jst
+        else f"订单 {apply_no} 推送聚水潭成功"
+    )
+    result.steps = tracer.steps
+    logger.info("OEM 推送结束 request_id=%s %s", request_id, result.message)
+    return result
+
+# ----- app/services/order_sync.py -----
+from __future__ import annotations
+
+import calendar
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+from app.config import Settings
+from app.feishu.client import FeishuClient
+from app.fields import (
+    COL_DS_AMOUNT,
+    COL_DS_ONLINE_PRODUCT_NAME,
+    COL_DS_ORDER_DATE,
+    COL_DS_PAY_DATE,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 35 页
+------------------------------------------------------------------------
+    COL_DS_QTY,
+    COL_DS_SHOP_SITE,
+    COL_DS_SKU_ID,
+    COL_DS_STYLE_CODE,
+    COL_DS_SO_ID,
+    COL_DS_TRACKING_NO,
+    field_int,
+    field_money,
+    field_text,
+)
+from app.jushuitan.client import JushuitanClient
+from app.order_line_index import OrderLineIndexStore
+
+logger = logging.getLogger(__name__)
+
+_QUERY_TIME_FMT = "%Y-%m-%d %H:%M:%S"
+_MAX_QUERY_DAYS = 7
+CHUNK_DELAY_SECONDS = 2.0
+PAGE_DELAY_SECONDS = 1.0
+LOGISTIC_BATCH_SIZE = 50
+LOGISTIC_DELAY_SECONDS = 1.0
+REFUND_STATUS_SUCCESS = "success"
+OFFLINE_SHOP_SITE = "线下店铺"
+WECHAT_MINI_SHOP_NAME = "微信小程序"
+
+# 聚合主键：下单月份 + 电商平台 + 69码
+_AggKey = tuple[str, str, str]
+
+
+@dataclass
+class OrderSyncResult:
+    request_id: str
+    table_id: str
+    modified_begin: str
+    modified_end: str
+    target_months: list[str] = field(default_factory=list)
+    orders_fetched: int = 0
+    rows_built: int = 0
+    rows_created: int = 0
+    rows_updated: int = 0
+    rows_deleted: int = 0
+    message: str = ""
+    errors: list[str] = field(default_factory=list)
+    steps: list[dict[str, Any]] = field(default_factory=list)
+
+
+class _OrderSyncTracer:
+    def __init__(self, request_id: str, table_id: str) -> None:
+        self.request_id = request_id
+        self.table_id = table_id
+
+
+【请填写：软件全称】 【请填写：版本号】    第 36 页
+------------------------------------------------------------------------
+        self.steps: list[dict[str, Any]] = []
+
+    def record(self, step: str, ok: bool, **detail: Any) -> None:
+        entry: dict[str, Any] = {"step": step, "ok": ok, **detail}
+        self.steps.append(entry)
+        logger.info(
+            "order_sync step request_id=%s table_id=%s step=%s ok=%s detail=%s",
+            self.request_id,
+            self.table_id,
+            step,
+            ok,
+            detail,
+        )
+
+
+def _split_query_windows(begin: str, end: str, max_days: int = _MAX_QUERY_DAYS) -> list[tuple[str, str]]:
+    start = datetime.strptime(begin, _QUERY_TIME_FMT)
+    finish = datetime.strptime(end, _QUERY_TIME_FMT)
+    windows: list[tuple[str, str]] = []
+    cursor = start
+    while cursor <= finish:
+        window_end = min(
+            cursor + timedelta(days=max_days - 1, hours=23, minutes=59, seconds=59),
+            finish,
+        )
+        windows.append((cursor.strftime(_QUERY_TIME_FMT), window_end.strftime(_QUERY_TIME_FMT)))
+        cursor = window_end + timedelta(seconds=1)
+    return windows
+
+
+def format_month_label(dt: datetime) -> str:
+    """下单时间展示：2026年03月。"""
+    return f"{dt.year}年{dt.month:02d}月"
+
+
+def previous_three_months(now: datetime | None = None) -> list[tuple[str, datetime, datetime]]:
+    """
+    返回上三个完整自然月，每项为 (标签, 月初, 月末)。
+    例如 7 月 6 日 → 4、5、6 月。
+    """
+    now = now or datetime.now()
+    first_this = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    months: list[tuple[str, datetime, datetime]] = []
+    cursor = first_this
+    for _ in range(3):
+        last_day_prev = cursor - timedelta(seconds=1)
+        month_start = last_day_prev.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        label = format_month_label(month_start)
+        months.append((label, month_start, last_day_prev))
+        cursor = month_start
+
+
+【请填写：软件全称】 【请填写：版本号】    第 37 页
+------------------------------------------------------------------------
+    months.reverse()
+    return months
+
+
+def year_range(year: int) -> tuple[str, str]:
+    return f"{year:04d}-01-01 00:00:00", f"{year:04d}-12-31 23:59:59"
+
+
+def months_in_year(year: int) -> list[tuple[str, datetime, datetime]]:
+    result: list[tuple[str, datetime, datetime]] = []
+    for month in range(1, 13):
+        start = datetime(year, month, 1)
+        last = calendar.monthrange(year, month)[1]
+        end = datetime(year, month, last, 23, 59, 59)
+        result.append((format_month_label(start), start, end))
+    return result
+
+
+def agg_index_key(month_label: str, shop_site: str, sku_id: str) -> str:
+    return f"{month_label}|{shop_site}|{sku_id}"
+
+
+def _format_pay_date(value: Any) -> str:
+    """付款日期：优先原文字符串，否则解析后格式化为 YYYY-MM-DD HH:mm:ss。"""
+    text = field_text(value)
+    if text:
+        return text
+    dt = _parse_order_datetime(value)
+    if dt:
+        return dt.strftime(_QUERY_TIME_FMT)
+    return ""
+
+
+def _split_tracking_raw(raw: str) -> list[str]:
+    """拆分单个字段中可能包含的多个快递单号（不用空格拆，避免误伤单号）。"""
+    if not raw:
+        return []
+    normalized = (
+        raw.strip()
+        .replace("，", "、")
+        .replace(",", "、")
+        .replace(";", "、")
+        .replace("；", "、")
+        .replace("/", "、")
+        .replace("|", "、")
+        .replace("\n", "、")
+    )
+    parts: list[str] = []
+    for chunk in normalized.split("、"):
+        part = chunk.strip()
+
+
+【请填写：软件全称】 【请填写：版本号】    第 38 页
+------------------------------------------------------------------------
+        if part and part not in parts:
+            parts.append(part)
+    return parts
+
+
+def _tracking_nos(order: dict[str, Any]) -> list[str]:
+    """订单快递单号：优先物流补全结果，其次订单 l_id。"""
+    enriched = order.get("_tracking_nos")
+    if isinstance(enriched, list):
+        return [str(x).strip() for x in enriched if str(x).strip()]
+    raw = field_text(order.get("l_id") or order.get("logistics_no"))
+    return _split_tracking_raw(raw)
+
+
+def _append_unique(bucket: list[str], value: str) -> None:
+    text = value.strip()
+    if text and text not in bucket:
+        bucket.append(text)
+
+
+def _join_unique(values: list[str]) -> str:
+    """多值写入飞书：用顿号拼接，保持出现顺序。"""
+    out: list[str] = []
+    for v in values:
+        _append_unique(out, v)
+    return "、".join(out)
+
+
+def _enrich_orders_with_logistics(
+    jst: JushuitanClient,
+    orders: list[dict[str, Any]],
+    *,
+    request_id: str,
+    tracer: _OrderSyncTracer,
+) -> None:
+    """
+    订单查询中的 l_id 经常为空；用 /open/logistic/query 按 so_id 批量补全。
+    同一 so_id 多条物流会全部保留，供后续按店铺+SKU 聚合拼接。
+    """
+    so_ids = list(
+        dict.fromkeys(
+            field_text(o.get("so_id")) for o in orders if field_text(o.get("so_id"))
+        )
+    )
+    if not so_ids:
+        tracer.record("jst_logistics", True, skipped=True, reason="no_so_id")
+        return
+
+    tracking_map: dict[str, list[str]] = {}
+    for order in orders:
+
+
+【请填写：软件全称】 【请填写：版本号】    第 39 页
+------------------------------------------------------------------------
+        so_id = field_text(order.get("so_id"))
+        if not so_id:
+            continue
+        for tid in _split_tracking_raw(
+            field_text(order.get("l_id") or order.get("logistics_no"))
+        ):
+            _append_unique(tracking_map.setdefault(so_id, []), tid)
+
+    queried = 0
+    for i in range(0, len(so_ids), LOGISTIC_BATCH_SIZE):
+        chunk = so_ids[i : i + LOGISTIC_BATCH_SIZE]
+        queried += len(chunk)
+        try:
+            logistics = jst.query_logistics(chunk)
+        except Exception as e:
+            logger.warning(
+                "物流补全失败 request_id=%s batch=%s err=%s",
+                request_id,
+                i // LOGISTIC_BATCH_SIZE + 1,
+                e,
+            )
+            tracer.record(
+                "jst_logistics",
+                False,
+                batch=i // LOGISTIC_BATCH_SIZE + 1,
+                error=str(e),
+            )
+            continue
+        for item in logistics:
+            so_id = field_text(item.get("so_id"))
+            raw = field_text(
+                item.get("l_id") or item.get("logistics_no") or item.get("快递单号")
+            )
+            if not so_id or not raw:
+                continue
+            bucket = tracking_map.setdefault(so_id, [])
+            for tid in _split_tracking_raw(raw):
+                _append_unique(bucket, tid)
+        if i + LOGISTIC_BATCH_SIZE < len(so_ids):
+            time.sleep(LOGISTIC_DELAY_SECONDS)
+
+    filled = 0
+    for order in orders:
+        so_id = field_text(order.get("so_id"))
+        nos = tracking_map.get(so_id) or []
+        order["_tracking_nos"] = nos
+        if nos:
+            filled += 1
+
+    tracer.record(
+
+
+【请填写：软件全称】 【请填写：版本号】    第 40 页
+------------------------------------------------------------------------
+        "jst_logistics",
+        True,
+        so_ids=len(so_ids),
+        queried=queried,
+        orders_with_tracking=filled,
+        unique_tracking_keys=sum(1 for v in tracking_map.values() if v),
+    )
+    logger.info(
+        "物流单号补全 request_id=%s so_ids=%s with_tracking=%s",
+        request_id,
+        len(so_ids),
+        filled,
+    )
+
+
+def _parse_order_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = field_text(value)
+    if not text:
+        return None
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d",
+    ):
+        try:
+            return datetime.strptime(text[:19] if len(text) >= 19 else text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _is_refund_success(item: dict[str, Any]) -> bool:
+    return field_text(item.get("refund_status")).strip().lower() == REFUND_STATUS_SUCCESS
+
+
+def _slim_order(order: dict[str, Any]) -> dict[str, Any]:
+    """只保留汇总所需字段。同一 so_id 后出现的版本整单替换，避免重复累加。"""
+    items_out: list[dict[str, Any]] = []
+    items = order.get("items") or []
+
+
+【请填写：软件全称】 【请填写：版本号】    第 41 页
+------------------------------------------------------------------------
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            items_out.append(
+                {
+                    "sku_id": item.get("sku_id"),
+                    "i_id": item.get("i_id"),
+                    "name": item.get("name"),
+                    "qty": item.get("qty"),
+                    "amount": item.get("amount"),
+                    "refund_status": item.get("refund_status"),
+                }
+            )
+    return {
+        "so_id": order.get("so_id"),
+        "shop_site": order.get("shop_site"),
+        "shop_name": order.get("shop_name"),
+        "modified": order.get("modified"),
+        "pay_date": order.get("pay_date"),
+        "l_id": order.get("l_id") or order.get("logistics_no"),
+        "items": items_out,
+    }
+
+
+def _include_in_stats(order: dict[str, Any]) -> bool:
+    """线上店铺都要；线下店铺只保留店铺名称为微信小程序的单。"""
+    shop_site = field_text(order.get("shop_site")).strip()
+    if shop_site != OFFLINE_SHOP_SITE:
+        return True
+    return field_text(order.get("shop_name")).strip() == WECHAT_MINI_SHOP_NAME
+
+
+def _fetch_orders_serial(
+    jst: JushuitanClient,
+    begin: str,
+    end: str,
+    *,
+    request_id: str,
+    tracer: _OrderSyncTracer,
+) -> list[dict[str, Any]]:
+    """分页拉取。so_id 重复时保留最后一版精简记录，不在此处累加数量。"""
+    windows = _split_query_windows(begin, end)
+    by_so: dict[str, dict[str, Any]] = {}
+
+    for chunk_idx, (win_begin, win_end) in enumerate(windows, start=1):
+        logger.info(
+            "聚水潭订单分片 request_id=%s chunk=%s/%s %s ~ %s",
+            request_id,
+            chunk_idx,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 42 页
+------------------------------------------------------------------------
+            len(windows),
+            win_begin,
+            win_end,
+        )
+        page = 1
+        chunk_new = 0
+        while True:
+            orders, has_next = jst.query_orders(
+                modified_begin=win_begin,
+                modified_end=win_end,
+                page_index=page,
+                page_size=50,
+            )
+            for order in orders:
+                so_id = field_text(order.get("so_id"))
+                if not so_id:
+                    continue
+                if not _include_in_stats(order):
+                    by_so.pop(so_id, None)
+                    continue
+                if so_id not in by_so:
+                    chunk_new += 1
+                by_so[so_id] = _slim_order(order)
+            if not has_next or not orders:
+                break
+            page += 1
+            time.sleep(PAGE_DELAY_SECONDS)
+
+        tracer.record(
+            "jst_orders",
+            True,
+            chunk=chunk_idx,
+            range_begin=win_begin,
+            range_end=win_end,
+            new_orders=chunk_new,
+            total_unique=len(by_so),
+        )
+        if chunk_idx < len(windows):
+            time.sleep(CHUNK_DELAY_SECONDS)
+
+    return list(by_so.values())
+
+
+def _platform_label(order: dict[str, Any]) -> str:
+    """电商平台：线下店铺写成真实店铺名，其它站点仍用 shop_site。"""
+    shop_site = field_text(order.get("shop_site"))
+    if shop_site == OFFLINE_SHOP_SITE:
+        return field_text(order.get("shop_name")) or shop_site
+    return shop_site
+
+
+
+【请填写：软件全称】 【请填写：版本号】    第 43 页
+------------------------------------------------------------------------
+
+def _aggregate_orders(
+    orders: list[dict[str, Any]],
+    month_labels: set[str],
+) -> dict[_AggKey, dict[str, Any]]:
+    """
+    按「年月份 + 电商平台 + sku_id」聚合（三者唯一确定一行）。
+    电商平台：shop_site 为「线下店铺」时用 shop_name，否则用 shop_site。
+    线下店铺只统计店铺名称为「微信小程序」的订单，其它线下店整单不计入。
+
+    快递单号归属规则（按订单→商品）：
+    - 订单快递单号只归到该订单里实际包含的 SKU
+    - 例：订单1 含 A、B 快递 K1；订单2 含 A、C 快递 K2
+      → (月,Shop,A)=K1、K2；(月,Shop,B)=K1；(月,Shop,C)=K2
+
+    其它：销量/实收金额累加；refund_status=success 商品不计；
+    上线商品名称取 items.name。
+    """
+    groups: dict[_AggKey, dict[str, Any]] = {}
+    so_id_lists: dict[_AggKey, list[str]] = {}
+    tracking_lists: dict[_AggKey, list[str]] = {}
+    pay_date_lists: dict[_AggKey, list[str]] = {}
+
+    for order in orders:
+        if not _include_in_stats(order):
+            continue
+        shop_site = _platform_label(order)
+        order_dt = _parse_order_datetime(order.get("modified"))
+        if not order_dt:
+            continue
+        month_label = format_month_label(order_dt)
+        if month_label not in month_labels:
+            continue
+
+        so_id = field_text(order.get("so_id"))
+        order_trackings = _tracking_nos(order)
+        pay_date = _format_pay_date(order.get("pay_date"))
+        items = order.get("items") or []
+        if not isinstance(items, list):
+            continue
+
+        # 先按本单 SKU 汇总数量/金额，再把本单快递单号各挂一次到这些 SKU 上
+        per_sku: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if _is_refund_success(item):
+                continue
+            sku_id = field_text(item.get("sku_id"))
+            if not sku_id:
+
+
+【请填写：软件全称】 【请填写：版本号】    第 44 页
+------------------------------------------------------------------------
+                continue
+            slot = per_sku.get(sku_id)
+            if slot is None:
+                slot = {
+                    "qty": 0,
+                    "amount": 0.0,
+                    "name": field_text(item.get("name")),
+                    "i_id": field_text(item.get("i_id")),
+                }
+                per_sku[sku_id] = slot
+            slot["qty"] += field_int(item.get("qty"))
+            slot["amount"] = round(float(slot["amount"]) + field_money(item.get("amount")), 2)
+            if not slot["name"]:
+                slot["name"] = field_text(item.get("name"))
+            if not slot["i_id"]:
+                slot["i_id"] = field_text(item.get("i_id"))
+
+        for sku_id, slot in per_sku.items():
+            key = (month_label, shop_site, sku_id)
+            if key not in groups:
+                groups[key] = {
+                    COL_DS_ORDER_DATE: month_label,
+                    COL_DS_SHOP_SITE: shop_site,
+                    COL_DS_SKU_ID: sku_id,
+                    COL_DS_STYLE_CODE: slot["i_id"],
+                    COL_DS_ONLINE_PRODUCT_NAME: slot["name"],
+                    COL_DS_QTY: 0,
+                    COL_DS_AMOUNT: 0.0,
+                }
+                so_id_lists[key] = []
+                tracking_lists[key] = []
+                pay_date_lists[key] = []
+
+            groups[key][COL_DS_QTY] += int(slot["qty"])
+            groups[key][COL_DS_AMOUNT] = round(
+                float(groups[key][COL_DS_AMOUNT]) + float(slot["amount"]), 2
+            )
+            if slot["name"] and not groups[key].get(COL_DS_ONLINE_PRODUCT_NAME):
+                groups[key][COL_DS_ONLINE_PRODUCT_NAME] = slot["name"]
+            if slot["i_id"] and not groups[key].get(COL_DS_STYLE_CODE):
+                groups[key][COL_DS_STYLE_CODE] = slot["i_id"]
+
+            # 本单快递单号 / 线上订单号：每个「订单×SKU」只记一次
+            _append_unique(so_id_lists[key], so_id)
+            for tid in order_trackings:
+                _append_unique(tracking_lists[key], tid)
+            _append_unique(pay_date_lists[key], pay_date)
+
+    multi_tracking = 0
+    for key, row in groups.items():
+
+
+【请填写：软件全称】 【请填写：版本号】    第 45 页
+------------------------------------------------------------------------
+        trackings = tracking_lists.get(key, [])
+        row[COL_DS_SO_ID] = _join_unique(so_id_lists.get(key, []))
+        row[COL_DS_TRACKING_NO] = _join_unique(trackings)
+        row[COL_DS_PAY_DATE] = _join_unique(pay_date_lists.get(key, []))
+        if len(trackings) > 1:
+            multi_tracking += 1
+    logger.info(
+        "聚合完成 groups=%s multi_tracking_rows=%s",
+        len(groups),
+        multi_tracking,
+    )
+    return groups
+
+
+def _delete_months_from_feishu(
+    feishu: FeishuClient,
+    table_id: str,
+    month_labels: set[str],
+    index: OrderLineIndexStore,
+) -> int:
+    """删除飞书表中下单时间属于目标月份的行，并清理索引。"""
+    if not month_labels:
+        return 0
+    record_ids: list[str] = []
+    index_keys: list[str] = []
+    for page in feishu.iter_record_pages(table_id):
+        for rec in page:
+            rid = rec.get("record_id")
+            fields = rec.get("fields") or {}
+            if not isinstance(fields, dict) or not rid:
+                continue
+            month = field_text(fields.get(COL_DS_ORDER_DATE))
+            if month not in month_labels:
+                continue
+            record_ids.append(str(rid))
+            shop = field_text(fields.get(COL_DS_SHOP_SITE))
+            sku = field_text(fields.get(COL_DS_SKU_ID))
+            if month and sku:
+                index_keys.append(agg_index_key(month, shop, sku))
+    deleted = 0
+    if record_ids:
+        deleted = feishu.batch_delete_records(table_id, record_ids)
+    if index_keys:
+        index.delete_many(index_keys)
+    return deleted
+
+
+def _create_rows(
+    feishu: FeishuClient,
+    table_id: str,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 46 页
+------------------------------------------------------------------------
+    rows: list[dict[str, Any]],
+    index: OrderLineIndexStore,
+) -> int:
+    if not rows:
+        return 0
+    paired = feishu.batch_create_records_returning(table_id, rows)
+    mapping: dict[str, str] = {}
+    for src, rid in paired:
+        mapping[
+            agg_index_key(
+                field_text(src.get(COL_DS_ORDER_DATE)),
+                field_text(src.get(COL_DS_SHOP_SITE)),
+                field_text(src.get(COL_DS_SKU_ID)),
+            )
+        ] = rid
+    index.set_many(mapping)
+    return len(paired)
+
+
+def run_order_sync(
+    *,
+    feishu: FeishuClient,
+    jst: JushuitanClient,
+    settings: Settings,
+    index_store: OrderLineIndexStore,
+    modified_begin: str | None = None,
+    modified_end: str | None = None,
+    target_months: list[tuple[str, datetime, datetime]] | None = None,
+    table_id: str | None = None,
+    request_id: str | None = None,
+) -> OrderSyncResult:
+    """
+    按月聚合订单写入飞书：
+    - 查询 status=Sent；线上店铺全部计入，线下店铺只计入店铺名称为微信小程序
+    - 维度：年月份 + 电商平台 + sku_id 唯一一行；销量/实收金额累加
+    - 电商平台：微信小程序写店铺名，其它线上站点写 shop_site
+    - 快递单号：只归到「该订单包含的 SKU」；同 SKU 跨单用「、」合并
+      （例：单1含A/B→K1，单2含A/C→K2 ⇒ A=K1、K2；B=K1；C=K2）
+    - 线上订单号、付款日期同样按 SKU 归属合并
+    - items.refund_status=success 不计入
+    - 上线商品名称取 items.name；款式编码取 items.i_id；商品名称不写（飞书自动处理）
+    - 下单时间格式：xxxx年xx月（来源 modified）
+    - 同一 so_id 只保留最后一版，全部拉完再汇总
+    - 查询失败不改飞书；汇总成功后才删除目标月并重写
+    """
+    request_id = request_id or str(uuid.uuid4())
+    table_id = table_id or settings.feishu_table_dianshang
+    tracer = _OrderSyncTracer(request_id, table_id)
+
+    if target_months is None:
+
+
+【请填写：软件全称】 【请填写：版本号】    第 47 页
+------------------------------------------------------------------------
+        target_months = previous_three_months()
+    month_labels = [m[0] for m in target_months]
+    month_label_set = set(month_labels)
+
+    if modified_begin is None or modified_end is None:
+        begin_dt = target_months[0][1]
+        end_dt = target_months[-1][2]
+        # 向后缓冲数日，覆盖月末后才改到目标月的单据；历史月不再拉到「现在」以免按月串行时重复全量查询
+        now = datetime.now().replace(microsecond=0)
+        buffered_end = end_dt + timedelta(days=7)
+        if buffered_end > now:
+            buffered_end = now
+        modified_begin = begin_dt.strftime(_QUERY_TIME_FMT)
+        modified_end = buffered_end.strftime(_QUERY_TIME_FMT)
+
+    result = OrderSyncResult(
+        request_id=request_id,
+        table_id=table_id,
+        modified_begin=modified_begin,
+        modified_end=modified_end,
+        target_months=month_labels,
+    )
+
+    logger.info(
+        "开始月度订单聚合同步 request_id=%s table=%s months=%s range=%s ~ %s",
+        request_id,
+        table_id,
+        month_labels,
+        modified_begin,
+        modified_end,
+    )
+    tracer.record(
+        "start",
+        True,
+        target_months=month_labels,
+        modified_begin=modified_begin,
+        modified_end=modified_end,
+    )
+
+    try:
+        orders = _fetch_orders_serial(
+            jst, modified_begin, modified_end, request_id=request_id, tracer=tracer
+        )
+    except Exception as e:
+        err = str(e)
+        result.errors.append(err)
+        result.message = f"订单查询失败，未修改飞书: {err}"
+        tracer.record("jst_orders", False, error=err)
+        result.steps = tracer.steps
+        return result
+
+
+【请填写：软件全称】 【请填写：版本号】    第 48 页
+------------------------------------------------------------------------
+
+    result.orders_fetched = len(orders)
+    try:
+        _enrich_orders_with_logistics(
+            jst, orders, request_id=request_id, tracer=tracer
+        )
+    except Exception as e:
+        err = str(e)
+        logger.warning("物流补全异常，继续用订单自带 l_id request_id=%s err=%s", request_id, err)
+        result.errors.append(f"物流补全失败: {err}")
+        tracer.record("jst_logistics", False, error=err)
+
+    groups = _aggregate_orders(orders, month_label_set)
+    result.rows_built = len(groups)
+    multi_tracking = sum(
+        1
+        for r in groups.values()
+        if "、" in field_text(r.get(COL_DS_TRACKING_NO))
+    )
+    tracer.record(
+        "aggregate",
+        True,
+        groups=len(groups),
+        orders=len(orders),
+        multi_tracking_rows=multi_tracking,
+    )
+    # 汇总已完成，释放订单明细，后续只保留聚合结果
+    del orders
+
+    try:
+        deleted = _delete_months_from_feishu(
+            feishu, table_id, month_label_set, index_store
+        )
+        result.rows_deleted = deleted
+        tracer.record("feishu_delete_months", True, months=month_labels, deleted=deleted)
+    except Exception as e:
+        err = str(e)
+        result.errors.append(f"删除旧月数据失败，未写入新数据: {err}")
+        result.message = result.errors[-1]
+        tracer.record("feishu_delete_months", False, error=err)
+        result.steps = tracer.steps
+        return result
+
+    if not groups:
+        result.message = (
+            f"统计完成：目标月 {','.join(month_labels)} 无有效已发货商品行，"
+            f"已删除旧数据 {result.rows_deleted} 行"
+        )
+        result.steps = tracer.steps
+        return result
+
+
+【请填写：软件全称】 【请填写：版本号】    第 49 页
+------------------------------------------------------------------------
+
+    rows = list(groups.values())
+    try:
+        created = _create_rows(feishu, table_id, rows, index_store)
+        result.rows_created = created
+        tracer.record("feishu_create", True, created=created)
+    except Exception as e:
+        err = str(e)
+        result.errors.append(err)
+        result.message = f"飞书写入失败: {err}"
+        tracer.record("feishu_create", False, error=err)
+        result.steps = tracer.steps
+        return result
+
+    result.steps = tracer.steps
+    result.message = (
+        f"月度统计完成：月份 {','.join(month_labels)}，"
+        f"查询订单 {result.orders_fetched}，聚合 {result.rows_built} 行，"
+        f"删除旧数据 {result.rows_deleted}，新写入 {result.rows_created}"
+    )
+    logger.info("月度订单聚合同步结束 request_id=%s %s", request_id, result.message)
+    return result
+
+
+def run_monthly_order_sync(
+    *,
+    feishu: FeishuClient,
+    jst: JushuitanClient,
+    settings: Settings,
+    index_store: OrderLineIndexStore,
+    now: datetime | None = None,
+) -> OrderSyncResult:
+    """每月 6 日任务：统计上三个自然月并回写飞书。"""
+    return run_order_sync(
+        feishu=feishu,
+        jst=jst,
+        settings=settings,
+        index_store=index_store,
+        target_months=previous_three_months(now),
+    )
+
+
+# 兼容旧名称
+run_weekly_order_sync = run_monthly_order_sync
+
+# ----- app/services/single_push.py -----
+from __future__ import annotations
+
+import logging
+import uuid
+
+
+【请填写：软件全称】 【请填写：版本号】    第 50 页
+------------------------------------------------------------------------
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.config import Settings
+from app.feishu.client import FeishuClient
+from app.fields import (
+    COL_APPLY_DATE,
+    COL_CHANNEL,
+    COL_BARCODE,
+    COL_DISCOUNT_PRICE,
+    COL_EXPRESS_ADDRESS,
+    COL_INVOICE_AMOUNT,
+    COL_LINKED_PRODUCTS,
+    COL_PRODUCT_NAME,
+    COL_QTY,
+    COL_REMARK,
+    COL_RETAIL_PRICE,
+    COL_SUB_ORDER_NO,
+    COL_SYNC_STATUS,
+    COL_SYNC_TIME,
+    extract_link_record_ids,
+    feishu_sync_time_value,
+    resolve_sync_time_use_ms,
+    field_int,
+    field_money,
+    field_text,
+    format_order_date,
+    parse_express_address,
+    row_apply_date,
+    row_so_id,
+)
+from app.jushuitan.client import JushuitanClient
+from app.jushuitan.shop_resolver import parse_shop_id
+from app.jushuitan.sign import biz_json
+from app.push_state import PushStateStore
+from app.services.batch_push import (
+    _sanitize_jst_order,
+    _summarize_jst_response,
+    _truncate_fail_reason,
+    _validate_receiver,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class SinglePushResult:
+    request_id: str
+    record_id: str
+    so_id: str
+
+
+【请填写：软件全称】 【请填写：版本号】    第 51 页
+------------------------------------------------------------------------
+    ok: bool
+    skipped_jst: bool = False
+    message: str = ""
+    jst_response: dict[str, Any] | None = None
+    errors: list[str] = field(default_factory=list)
+    steps: list[dict[str, Any]] = field(default_factory=list)
+
+
+class _SinglePushTracer:
+    def __init__(self, request_id: str, record_id: str) -> None:
+        self.request_id = request_id
+        self.record_id = record_id
+        self.steps: list[dict[str, Any]] = []
+
+    def record(self, step: str, ok: bool, **detail: Any) -> None:
+        entry: dict[str, Any] = {"step": step, "ok": ok, **detail}
+        self.steps.append(entry)
+        logger.info(
+            "single_push step request_id=%s record_id=%s step=%s ok=%s detail=%s",
+            self.request_id,
+            self.record_id,
+            step,
+            ok,
+            {k: v for k, v in detail.items() if k != "request_body"},
+        )
+
+
+def _shop_sku_id(*, apply_no: str, item_fields: dict[str, Any]) -> str:
+    sub_order_no = field_text(item_fields.get(COL_SUB_ORDER_NO))
+    if sub_order_no:
+        return sub_order_no
+    barcode = field_text(item_fields.get(COL_BARCODE))
+    if apply_no and barcode:
+        return f"{apply_no}_{barcode}"
+    return barcode or apply_no
+
+
+def _build_jst_items(apply_no: str, item_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for rec in item_records:
+        f = rec.get("fields") or {}
+        if not isinstance(f, dict):
+            continue
+        barcode = field_text(f.get(COL_BARCODE))
+        if not barcode:
+            continue
+        qty = field_int(f.get(COL_QTY))
+        price = field_money(f.get(COL_DISCOUNT_PRICE), decimals=4)
+        base_price = field_money(f.get(COL_RETAIL_PRICE))
+        shop_sku = _shop_sku_id(apply_no=apply_no, item_fields=f)
+
+
+【请填写：软件全称】 【请填写：版本号】    第 52 页
+------------------------------------------------------------------------
+        amount = field_money(price * qty if qty else price)
+        item: dict[str, Any] = {
+            "sku_id": barcode,
+            "shop_sku_id": shop_sku,
+            "amount": amount,
+            "base_price": base_price,
+            "price": price,
+            "qty": qty,
+            "name": field_text(f.get(COL_PRODUCT_NAME)),
+            "outer_oi_id": shop_sku,
+        }
+        remark = field_text(f.get(COL_REMARK))
+        if remark:
+            item["remark"] = remark
+        items.append(item)
+    return items
+
+
+def _build_jst_pay(*, apply_no: str, order_date: str, pay_amount: float) -> dict[str, Any]:
+    """聚水潭 WAIT_SELLER_SEND_GOODS 需带 pay 节点，且 pay.amount 须与 pay_amount 一致。"""
+    return {
+        "outer_pay_id": f"{apply_no}pay",
+        "pay_date": order_date,
+        "payment": "微信",
+        "seller_account": "seller_account",
+        "buyer_account": "buyer_account",
+        "amount": pay_amount,
+    }
+
+
+def _build_jst_order_from_parent(
+    *,
+    apply_no: str,
+    parent_fields: dict[str, Any],
+    item_records: list[dict[str, Any]],
+    shop_id: int,
+) -> dict[str, Any]:
+    address, name, phone = parse_express_address(parent_fields.get(COL_EXPRESS_ADDRESS))
+    items = _build_jst_items(apply_no, item_records)
+    order_date = format_order_date(row_apply_date(parent_fields))
+    pay_amount = field_money(parent_fields.get(COL_INVOICE_AMOUNT))
+    order: dict[str, Any] = {
+        "shop_id": shop_id,
+        "so_id": apply_no,
+        "order_date": order_date,
+        "shop_status": "WAIT_SELLER_SEND_GOODS",
+        "shop_buyer_id": str(shop_id),
+        "receiver_address": address,
+        "receiver_name": name,
+        "receiver_phone": phone,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 53 页
+------------------------------------------------------------------------
+        "pay_amount": pay_amount,
+        "pay": _build_jst_pay(apply_no=apply_no, order_date=order_date, pay_amount=pay_amount),
+        "freight": 0.0,
+        "items": items,
+    }
+    remark = field_text(parent_fields.get(COL_REMARK))
+    if remark:
+        order["remark"] = remark
+    return order
+
+
+def _make_feishu_status_update(
+    record_id: str,
+    existing_fields: dict[str, Any],
+    *,
+    status: str,
+    sync_reason: str = "",
+    settings: Settings,
+    feishu: FeishuClient,
+    table_id: str,
+) -> dict[str, Any]:
+    use_ms = resolve_sync_time_use_ms(
+        existing_fields.get(COL_SYNC_TIME),
+        settings_use_ms=settings.sync_time_use_ms,
+        field_is_datetime=feishu.is_datetime_field(table_id, COL_SYNC_TIME),
+    )
+    fields: dict[str, Any] = {
+        COL_SYNC_STATUS: status,
+        COL_SYNC_TIME: feishu_sync_time_value(
+            existing_fields.get(COL_SYNC_TIME),
+            use_ms=use_ms,
+        ),
+    }
+    if sync_reason:
+        fields[settings.feishu_col_sync_reason] = _truncate_fail_reason(sync_reason)
+    return {"record_id": record_id, "fields": fields}
+
+
+def _fetch_linked_items(
+    feishu: FeishuClient,
+    *,
+    parent_table_id: str,
+    parent_fields: dict[str, Any],
+    items_table_id: str,
+) -> list[dict[str, Any]]:
+    link_ids = extract_link_record_ids(parent_fields.get(COL_LINKED_PRODUCTS))
+    if not link_ids:
+        return []
+    if not items_table_id:
+        raise ValueError("未配置关联子表 table_id，且无法从字段元数据解析")
+
+
+【请填写：软件全称】 【请填写：版本号】    第 54 页
+------------------------------------------------------------------------
+    return feishu.batch_get_records(items_table_id, link_ids)
+
+
+def run_single_push(
+    *,
+    record_id: str,
+    feishu: FeishuClient,
+    jst: JushuitanClient,
+    settings: Settings,
+    push_state: PushStateStore,
+    request_id: str | None = None,
+) -> SinglePushResult:
+    request_id = request_id or str(uuid.uuid4())
+    table_id = settings.feishu_table_wenchuang
+    tracer = _SinglePushTracer(request_id, record_id)
+    result = SinglePushResult(
+        request_id=request_id,
+        record_id=record_id,
+        so_id="",
+        ok=False,
+    )
+
+    logger.info("开始单行推送 request_id=%s record_id=%s", request_id, record_id)
+    tracer.record("start", True, table_id=table_id, build="single-push-v1")
+
+    try:
+        record = feishu.get_record(table_id, record_id)
+    except Exception as e:
+        err = str(e)
+        tracer.record(
+            "feishu_get",
+            False,
+            error=err,
+            table_id=table_id,
+            record_id=record_id,
+        )
+        raise
+
+    parent_fields = record.get("fields") or {}
+    if not isinstance(parent_fields, dict):
+        msg = "父表记录缺少 fields"
+        result.message = msg
+        result.errors.append(msg)
+        tracer.record("feishu_get", False, error=msg)
+        result.steps = tracer.steps
+        return result
+
+    apply_no = row_so_id(parent_fields)
+    result.so_id = apply_no
+    if not apply_no:
+
+
+【请填写：软件全称】 【请填写：版本号】    第 55 页
+------------------------------------------------------------------------
+        msg = "申请编号为空，无法推送"
+        result.message = msg
+        result.errors.append(msg)
+        tracer.record("validate", False, error=msg)
+        result.steps = tracer.steps
+        return result
+
+    current_status = field_text(parent_fields.get(COL_SYNC_STATUS))
+    if current_status == settings.sync_status_success:
+        result.ok = True
+        result.message = "该订单已同步成功，无需重复推送"
+        tracer.record("skip", True, reason="already_synced", so_id=apply_no)
+        result.steps = tracer.steps
+        return result
+
+    items_table_id = feishu.resolve_linked_table_id(
+        table_id,
+        COL_LINKED_PRODUCTS,
+        fallback_table_id=settings.feishu_table_wenchuang_items.strip(),
+    )
+    link_ids = extract_link_record_ids(parent_fields.get(COL_LINKED_PRODUCTS))
+    try:
+        item_records = _fetch_linked_items(
+            feishu,
+            parent_table_id=table_id,
+            parent_fields=parent_fields,
+            items_table_id=items_table_id,
+        )
+    except Exception as e:
+        msg = str(e)
+        result.message = msg
+        result.errors.append(msg)
+        tracer.record("feishu_items", False, error=msg, link_record_ids=link_ids)
+        result.steps = tracer.steps
+        return result
+
+    tracer.record(
+        "feishu_get",
+        True,
+        so_id=apply_no,
+        items_table_id=items_table_id,
+        link_record_ids=link_ids,
+        item_count=len(item_records),
+        sync_status=current_status,
+        **(
+            {"raw_linked_field": parent_fields.get(COL_LINKED_PRODUCTS)}
+            if not link_ids
+            else {}
+        ),
+    )
+
+
+【请填写：软件全称】 【请填写：版本号】    第 56 页
+------------------------------------------------------------------------
+
+    if not item_records:
+        msg = "商品信息不能为空"
+        update = _make_feishu_status_update(
+            record_id,
+            parent_fields,
+            status=settings.sync_status_failed,
+            sync_reason=msg,
+            settings=settings,
+            feishu=feishu,
+            table_id=table_id,
+        )
+        try:
+            feishu.batch_update_records(table_id, [update])
+        except Exception as e:
+            result.errors.append(str(e))
+        result.message = msg
+        result.errors.append(msg)
+        tracer.record("validate", False, error=msg)
+        result.steps = tracer.steps
+        return result
+
+    channel = field_text(parent_fields.get(COL_CHANNEL))
+    resolved_shop_id = parse_shop_id(channel)
+    if resolved_shop_id is None:
+        msg = f"渠道编码「{channel}」不是有效的聚水潭 shop_id（须为数字）"
+        update = _make_feishu_status_update(
+            record_id,
+            parent_fields,
+            status=settings.sync_status_failed,
+            sync_reason=msg,
+            settings=settings,
+            feishu=feishu,
+            table_id=table_id,
+        )
+        feishu.batch_update_records(table_id, [update])
+        result.message = msg
+        result.errors.append(msg)
+        tracer.record("shop_id_resolve", False, channel=channel, error=msg)
+        result.steps = tracer.steps
+        return result
+
+    recv_err = _validate_receiver(parent_fields.get(COL_EXPRESS_ADDRESS))
+    if recv_err:
+        update = _make_feishu_status_update(
+            record_id,
+            parent_fields,
+            status=settings.sync_status_failed,
+            sync_reason=recv_err,
+            settings=settings,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 57 页
+------------------------------------------------------------------------
+            feishu=feishu,
+            table_id=table_id,
+        )
+        feishu.batch_update_records(table_id, [update])
+        result.message = recv_err
+        result.errors.append(recv_err)
+        tracer.record("receiver_validate", False, error=recv_err)
+        result.steps = tracer.steps
+        return result
+
+    order = _build_jst_order_from_parent(
+        apply_no=apply_no,
+        parent_fields=parent_fields,
+        item_records=item_records,
+        shop_id=resolved_shop_id,
+    )
+    if not order.get("items"):
+        msg = "商品信息不能为空"
+        update = _make_feishu_status_update(
+            record_id,
+            parent_fields,
+            status=settings.sync_status_failed,
+            sync_reason=msg,
+            settings=settings,
+            feishu=feishu,
+            table_id=table_id,
+        )
+        feishu.batch_update_records(table_id, [update])
+        result.message = msg
+        result.errors.append(msg)
+        tracer.record("validate", False, error=msg)
+        result.steps = tracer.steps
+        return result
+
+    jst_summary: dict[str, Any] | None = None
+    skip_jst = push_state.is_jst_success(apply_no)
+
+    if skip_jst:
+        result.skipped_jst = True
+        stored = push_state.get(apply_no) or {}
+        jst_summary = {
+            "so_id": apply_no,
+            "issuccess": True,
+            "msg": field_text(stored.get("msg")) or "聚水潭已推送成功（本地记录），仅重试飞书回写",
+            "o_id": field_text(stored.get("o_id")),
+        }
+        tracer.record(
+            "jst_upload",
+            True,
+            skipped=True,
+
+
+【请填写：软件全称】 【请填写：版本号】    第 58 页
+------------------------------------------------------------------------
+            reason="push_state_jst_success",
+            stored=stored,
+        )
+    else:
+        request_summary = {
+            "so_id": apply_no,
+            "order": _sanitize_jst_order(order),
+            "biz_json_sample": biz_json([order])[:800],
+        }
+        try:
+            responses = jst.upload_orders([order])
+        except Exception as e:
+            err = str(e)
+            logger.exception("单行订单上传失败 request_id=%s so_id=%s", request_id, apply_no)
+            update = _make_feishu_status_update(
+                record_id,
+                parent_fields,
+                status=settings.sync_status_failed,
+                sync_reason=err,
+                settings=settings,
+                feishu=feishu,
+                table_id=table_id,
+            )
+            try:
+                feishu.batch_update_records(table_id, [update])
+            except Exception as fe:
+                err = f"{err}；飞书回写也失败: {fe}"
+            result.message = err
+            result.errors.append(err)
+            tracer.record("jst_upload", False, request=request_summary, error=err)
+            result.steps = tracer.steps
+            return result
+
+        resp = responses[0] if responses else None
+        jst_summary = _summarize_jst_response(resp)
+        if not resp or resp.get("issuccess") is not True:
+            msg = jst_summary.get("msg") or "同步失败"
+            update = _make_feishu_status_update(
+                record_id,
+                parent_fields,
+                status=settings.sync_status_failed,
+                sync_reason=msg,
+                settings=settings,
+                feishu=feishu,
+                table_id=table_id,
+            )
+            feishu.batch_update_records(table_id, [update])
+            result.message = msg
+            result.errors.append(msg)
+            result.jst_response = jst_summary
+
+
+【请填写：软件全称】 【请填写：版本号】    第 59 页
+------------------------------------------------------------------------
+            tracer.record(
+                "jst_upload",
+                False,
+                request=request_summary,
+                response=jst_summary,
+            )
+            result.steps = tracer.steps
+            return result
+
+        push_state.mark_jst_success(
+            apply_no,
+            record_id=record_id,
+            o_id=field_text(jst_summary.get("o_id")),
+            msg=field_text(jst_summary.get("msg")),
+        )
+        tracer.record(
+            "jst_upload",
+            True,
+            request=request_summary,
+            response=jst_summary,
+            push_state_saved=True,
+        )
+
+    result.jst_response = jst_summary
+    success_update = _make_feishu_status_update(
+        record_id,
+        parent_fields,
+        status=settings.sync_status_success,
+        settings=settings,
+        feishu=feishu,
+        table_id=table_id,
+    )
+    try:
+        feishu.batch_update_records(table_id, [success_update])
+        push_state.mark_feishu_synced(apply_no)
+        tracer.record(
+            "feishu_update",
+            True,
+            update=success_update,
+        )
+    except Exception as e:
+        err = str(e)
+        result.message = (
+            f"聚水潭已推送成功，但飞书状态回写失败：{err}。"
+            "请再次点击推送，将仅重试飞书回写。"
+        )
+        result.errors.append(err)
+        tracer.record("feishu_update", False, update=success_update, error=err)
+        result.steps = tracer.steps
+        return result
+
+
+【请填写：软件全称】 【请填写：版本号】    第 60 页
+------------------------------------------------------------------------
+
+    result.ok = True
+    if result.skipped_jst:
+        result.message = f"订单 {apply_no} 飞书状态已补写成功（聚水潭此前已推送）"
+    else:
+        result.message = f"订单 {apply_no} 推送聚水潭成功"
+    result.steps = tracer.steps
+    logger.info("单行推送结束 request_id=%s %s", request_id, result.message)
+    return result

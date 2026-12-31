@@ -35,6 +35,14 @@ COL_SYNC_REASON = "同步原因"
 # 关联子表（品的数据）列名
 COL_SUB_ORDER_NO = "订单编号"
 
+# 聚水潭导出订单（附件统计源表）列名
+COL_JST_EXPORT_ATTACHMENT = "附件"
+COL_JST_EXPORT_STATUS = "统计状态"
+COL_JST_EXPORT_TIME = "统计时间"
+COL_JST_EXPORT_FAIL_REASON = "失败原因"
+JST_EXPORT_STATUS_DONE = "已统计"
+JST_EXPORT_STATUS_PENDING = "未统计"
+
 # 电商营收登记（月度聚合统计目标表）列名
 # 序号 / 应收金额 由飞书自动回填，同步不写
 COL_DS_ORDER_DATE = "下单时间"  # 格式：xxxx年xx月，取订单 modified 年月

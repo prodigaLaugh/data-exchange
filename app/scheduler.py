@@ -156,12 +156,13 @@ def start_scheduler() -> BackgroundScheduler:
     if _scheduler is not None:
         return _scheduler
     scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
-    scheduler.add_job(
-        _monthly_order_sync_job,
-        CronTrigger(day=6, hour=2, minute=0),
-        id="monthly_order_sync",
-        replace_existing=True,
-    )
+    # 定期拉取聚水潭订单并写入电商营收，暂时停用，改由导出表「统计订单」按钮处理。
+    # scheduler.add_job(
+    #     _monthly_order_sync_job,
+    #     CronTrigger(day=6, hour=2, minute=0),
+    #     id="monthly_order_sync",
+    #     replace_existing=True,
+    # )
     scheduler.add_job(
         _logistics_job,
         CronTrigger(hour=0, minute=0),
@@ -183,8 +184,9 @@ def start_scheduler() -> BackgroundScheduler:
     scheduler.start()
     _scheduler = scheduler
     logger.info(
-        "已启动定时任务：每月 6 日 02:00 上三月订单统计；每日 00:00 文创物流回写；"
+        "已启动定时任务：每日 00:00 文创物流回写；"
         "每日 01:00 OEM 快递单号回写；每日 06:00 库存回写"
+        "（每月订单统计已停用）"
     )
     return scheduler
 

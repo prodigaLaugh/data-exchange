@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     feishu_table_dianshang: str = Field(..., alias="FEISHU_TABLE_DIANSHANG")
     feishu_table_kucun: str = Field(..., alias="FEISHU_TABLE_KUCUN")
     feishu_table_oem: str = Field(..., alias="FEISHU_TABLE_OEM")
+    feishu_table_jst_export: str = Field(..., alias="FEISHU_TABLE_JST_EXPORT")
 
     jst_app_key: str = Field(..., alias="JST_APP_KEY")
     jst_app_secret: str = Field(..., alias="JST_APP_SECRET")

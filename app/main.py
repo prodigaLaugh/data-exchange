@@ -25,6 +25,7 @@ from app.scheduler import shutdown_scheduler, start_scheduler
 from app.services.batch_push import BatchPushResult, run_batch_push
 from app.services.inventory_sync import run_inventory_sync, run_single_inventory_sync
 from app.services.oem_push import run_oem_push
+from app.services.order_excel_sync import run_order_excel_sync, write_export_row_result
 from app.services.order_sync import months_in_year, previous_three_months, run_order_sync
 from app.services.single_push import SinglePushResult, run_single_push
 from app.order_line_index import OrderLineIndexStore
@@ -632,4 +633,142 @@ def manual_order_sync(
         },
     )
     log_request_failure(request, response.model_dump(), trace_file="order-sync")
+    return response
+
+
+def _run_order_excel_sync_background(
+    *,
+    request_id: str,
+    settings: Settings,
+    record_id: str,
+) -> None:
+    """后台读取附件 Excel 并统计，避免按钮请求被网关超时打断。"""
+    global _order_sync_running, _order_sync_request_id
+    feishu, _jst = _clients(settings)
+    index = OrderLineIndexStore(settings.order_line_index_file)
+    try:
+        result = run_order_excel_sync(
+            feishu=feishu,
+            settings=settings,
+            index_store=index,
+            record_id=record_id,
+            request_id=request_id,
+        )
+        if result.errors:
+            log_failure(
+                request_url="api://orders/stats-from-attachment/background",
+                request_method="JOB",
+                response={
+                    "request_id": request_id,
+                    "record_id": record_id,
+                    "message": result.message,
+                    "errors": result.errors,
+                    "target_months": result.target_months,
+                    "rows_created": result.rows_created,
+                    "rows_deleted": result.rows_deleted,
+                },
+            )
+        logger.info(
+            "后台附件订单统计结束 request_id=%s record_id=%s %s",
+            request_id,
+            record_id,
+            result.message,
+        )
+    except Exception as e:
+        logger.exception("后台附件订单统计异常 request_id=%s", request_id)
+        try:
+            write_export_row_result(
+                feishu,
+                settings.feishu_table_jst_export,
+                record_id,
+                success=False,
+                fail_reason=str(e),
+            )
+        except Exception as write_err:
+            logger.warning(
+                "后台异常后回写失败原因失败 request_id=%s record_id=%s err=%s",
+                request_id,
+                record_id,
+                write_err,
+            )
+        log_failure(
+            request_url="api://orders/stats-from-attachment/background",
+            request_method="JOB",
+            response={"request_id": request_id, "record_id": record_id, "error": str(e)},
+        )
+    finally:
+        with _order_sync_lock:
+            _order_sync_running = False
+            _order_sync_request_id = None
+
+
+@app.post("/api/v1/orders/stats-from-attachment", response_model=OrderSyncResponse)
+def stats_orders_from_attachment(
+    request: Request,
+    recordId: Annotated[str | None, Query(description="飞书 record_id")] = None,
+    record_id_query: Annotated[str | None, Query(alias="record_id")] = None,
+    _: Annotated[None, Depends(verify_submit_key)] = None,
+    settings: Settings = Depends(get_settings),
+) -> OrderSyncResponse:
+    """
+    飞书「统计订单」按钮：读取当前行附件中的聚水潭导出 Excel，
+    按现有规则汇总后覆盖写入电商营收登记中本次文件涉及的月份。
+    接口立即返回，进度与结果见服务日志。
+    """
+    global _order_sync_running, _order_sync_request_id
+    record_id = resolve_record_id(
+        request,
+        query_record_id=recordId,
+        query_record_id_snake=record_id_query,
+    )
+    if not record_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "recordId 不能为空",
+                "hint": '请传 JSON：{"recordId":"recXXX"}，或 URL：?recordId=recXXX',
+            },
+        )
+
+    request_id = str(uuid.uuid4())
+    with _order_sync_lock:
+        if _order_sync_running:
+            response = OrderSyncResponse(
+                ok=False,
+                request_id=_order_sync_request_id or request_id,
+                message="已有订单统计任务进行中，请稍后再试",
+                detail={"status": "busy", "running_request_id": _order_sync_request_id},
+            )
+            log_request_failure(
+                request, response.model_dump(), trace_file="order-excel-sync"
+            )
+            return response
+        _order_sync_running = True
+        _order_sync_request_id = request_id
+
+    thread = threading.Thread(
+        target=_run_order_excel_sync_background,
+        kwargs={
+            "request_id": request_id,
+            "settings": settings,
+            "record_id": record_id,
+        },
+        name=f"order-excel-{request_id[:8]}",
+        daemon=True,
+    )
+    thread.start()
+
+    response = OrderSyncResponse(
+        ok=True,
+        request_id=request_id,
+        message="附件订单统计已在后台开始执行，请通过服务日志查看进度与结果",
+        detail={
+            "status": "started",
+            "record_id": record_id,
+            "source_table_id": settings.feishu_table_jst_export,
+            "target_table_id": settings.feishu_table_dianshang,
+            "async": True,
+        },
+    )
+    log_request_failure(request, response.model_dump(), trace_file="order-excel-sync")
     return response
